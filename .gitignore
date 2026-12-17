@@ -36,6 +36,8 @@ packages/cli/ui-dist/
 out/
 lib/
 *.tsbuildinfo
+packages/sdk-runtime/src/*.d.ts
+packages/sdk-runtime/src/*.d.ts.map
 examples/my-app/generated-sdks/
 
 # =========================

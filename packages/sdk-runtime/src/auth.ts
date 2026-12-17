@@ -1,4 +1,3 @@
-import { type ClientRequest } from './types';
 
 export interface AuthProvider {
   /**
@@ -9,7 +8,7 @@ export interface AuthProvider {
 }
 
 export class StaticTokenProvider implements AuthProvider {
-  constructor(private token: string) {}
+  constructor(private token: string) { }
   getToken(): string {
     return this.token;
   }
@@ -18,45 +17,58 @@ export class StaticTokenProvider implements AuthProvider {
 export class OAuth2BearerProvider implements AuthProvider {
   private currentToken: string | null = null;
   private expiresAt: number = 0;
+  private inFlightRefresh: Promise<string | null> | null = null;
 
   constructor(
     private tokenUrl: string,
     private clientId: string,
     private clientSecret: string,
     private scope?: string,
-  ) {}
+  ) { }
 
   async getToken(): Promise<string | null> {
     if (this.currentToken && Date.now() < this.expiresAt) {
       return `Bearer ${this.currentToken}`;
     }
 
-    // Attempt to fetch new token
-    const body = new URLSearchParams({
-      grant_type: 'client_credentials',
-      client_id: this.clientId,
-      client_secret: this.clientSecret,
-    });
-    if (this.scope) body.append('scope', this.scope);
-
-    const res = await fetch(this.tokenUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: body.toString(),
-    });
-
-    if (!res.ok) {
-      throw new Error(`Failed to fetch OAuth2 token: ${res.status}`);
+    if (this.inFlightRefresh) {
+      return this.inFlightRefresh;
     }
 
-    const data = (await res.json()) as {
-      access_token: string;
-      expires_in?: number;
-    };
-    this.currentToken = data.access_token;
-    // Buffer expiration by 10 seconds
-    this.expiresAt = Date.now() + (data.expires_in || 3600) * 1000 - 10000;
+    this.inFlightRefresh = (async () => {
+      // Attempt to fetch new token
+      const body = new URLSearchParams({
+        grant_type: 'client_credentials',
+        client_id: this.clientId,
+        client_secret: this.clientSecret,
+      });
+      if (this.scope) body.append('scope', this.scope);
 
-    return `Bearer ${this.currentToken}`;
+      const res = await fetch(this.tokenUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+      });
+
+      if (!res.ok) {
+        throw new Error(`Failed to fetch OAuth2 token: ${res.status}`);
+      }
+
+      const data = (await res.json()) as {
+        access_token: string;
+        expires_in?: number;
+      };
+      this.currentToken = data.access_token;
+      // Buffer expiration by 10 seconds
+      this.expiresAt = Date.now() + (data.expires_in || 3600) * 1000 - 10000;
+
+      return `Bearer ${this.currentToken}`;
+    })();
+
+    try {
+      return await this.inFlightRefresh;
+    } finally {
+      this.inFlightRefresh = null;
+    }
   }
 }

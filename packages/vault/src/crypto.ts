@@ -10,6 +10,9 @@ import { join } from 'node:path';
 
 const ALGORITHM = 'aes-256-gcm';
 const REQUIRED_KEY_BYTES = 32;
+const REQUIRED_IV_BYTES = 12;
+const REQUIRED_AUTH_TAG_BYTES = 16;
+const HEX_REGEX = /^[0-9a-fA-F]+$/;
 
 export interface EncryptedEnvelope {
   ciphertext: string;
@@ -59,9 +62,33 @@ export function encrypt(plaintext: string, key: Buffer): EncryptedEnvelope {
  */
 export function decrypt(envelope: EncryptedEnvelope, key: Buffer): string {
   validateKeySize(key, 'decrypt');
+  if (
+    !envelope ||
+    typeof envelope.iv !== 'string' ||
+    typeof envelope.tag !== 'string' ||
+    typeof envelope.ciphertext !== 'string' ||
+    !HEX_REGEX.test(envelope.iv) ||
+    !HEX_REGEX.test(envelope.tag) ||
+    (envelope.ciphertext.length > 0 && !HEX_REGEX.test(envelope.ciphertext)) ||
+    envelope.ciphertext.length % 2 !== 0
+  ) {
+    throw new Error('[Axiomify Vault] decrypt: Malformed encrypted envelope.');
+  }
   const iv = Buffer.from(envelope.iv, 'hex');
   const tag = Buffer.from(envelope.tag, 'hex');
-  const decipher = createDecipheriv(ALGORITHM, key, iv);
+  if (iv.byteLength !== REQUIRED_IV_BYTES) {
+    throw new Error(
+      `[Axiomify Vault] decrypt: IV must be ${REQUIRED_IV_BYTES} bytes, got ${iv.byteLength}.`,
+    );
+  }
+  if (tag.byteLength !== REQUIRED_AUTH_TAG_BYTES) {
+    throw new Error(
+      `[Axiomify Vault] decrypt: GCM authentication tag must be ${REQUIRED_AUTH_TAG_BYTES} bytes, got ${tag.byteLength}.`,
+    );
+  }
+  const decipher = createDecipheriv(ALGORITHM, key, iv, {
+    authTagLength: REQUIRED_AUTH_TAG_BYTES,
+  });
   decipher.setAuthTag(tag);
   let plaintext = decipher.update(envelope.ciphertext, 'hex', 'utf8');
   plaintext += decipher.final('utf8');

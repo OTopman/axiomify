@@ -1,5 +1,5 @@
-import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import type { Job, JobStorage } from './storage';
 
 export type JobHandler<P = any> = (payload: P) => Promise<void> | void;
@@ -246,10 +246,11 @@ export class JobScheduler extends EventEmitter {
     this.running = false;
     if (this.timer) {
       clearTimeout(this.timer);
+      this.timer = undefined;
     }
-    // Wait for active workers to complete, with a deadline
+    // Wait for active workers and pending acquires to complete, with a deadline
     const deadline = Date.now() + this.options.drainTimeoutMs;
-    while (this.activeWorkers.size > 0) {
+    while (this.activeWorkers.size > 0 || this.pendingAcquires > 0) {
       if (Date.now() >= deadline) {
         console.warn(
           `[Axiomify Jobs] Drain timeout reached (${this.options.drainTimeoutMs}ms). ` +
@@ -261,53 +262,59 @@ export class JobScheduler extends EventEmitter {
     }
   }
 
+  private scheduleNextTick(): void {
+    if (!this.running || this.timer) return;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      this.tick();
+    }, this.options.pollIntervalMs);
+  }
+
   private tick(): void {
     if (!this.running) return;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
 
     this.checkCronSchedules().catch((err) => {
       console.error('[Axiomify Jobs] Cron schedule error:', err);
     });
 
-    if (
-      this.activeWorkers.size + this.pendingAcquires >=
+    this.fillWorkerSlots();
+  }
+
+  private fillWorkerSlots(): void {
+    if (!this.running) return;
+
+    while (
+      this.activeWorkers.size + this.pendingAcquires <
       this.options.maxConcurrency
     ) {
-      // Re-schedule when concurrency slots open
-      if (this.pendingAcquires === 0) {
-        this.timer = setTimeout(() => this.tick(), this.options.pollIntervalMs);
-      }
-      return;
+      this.pendingAcquires++;
+      this.storage
+        .acquireNext(this.options.queue, this.options.lockDurationMs)
+        .then((job) => {
+          this.pendingAcquires--;
+          if (job) {
+            const workerId = randomUUID();
+            this.activeWorkers.add(workerId);
+            this.executeJob(job).finally(() => {
+              this.activeWorkers.delete(workerId);
+              if (this.running) {
+                setImmediate(() => this.tick());
+              }
+            });
+          } else {
+            this.scheduleNextTick();
+          }
+        })
+        .catch((err) => {
+          this.pendingAcquires--;
+          console.error('[Axiomify Jobs] Error acquiring job:', err);
+          this.scheduleNextTick();
+        });
     }
-
-    this.pendingAcquires++;
-    this.storage
-      .acquireNext(this.options.queue, this.options.lockDurationMs)
-      .then((job) => {
-        this.pendingAcquires--;
-        if (job) {
-          const workerId = randomUUID();
-          this.activeWorkers.add(workerId);
-          this.executeJob(job).finally(() => {
-            this.activeWorkers.delete(workerId);
-            // Use setImmediate to yield to I/O between job picks, preventing event loop starvation
-            setImmediate(() => this.tick());
-          });
-        } else {
-          this.timer = setTimeout(
-            () => this.tick(),
-            this.options.pollIntervalMs,
-          );
-        }
-      })
-      .catch((err) => {
-        this.pendingAcquires--;
-        console.error('[Axiomify Jobs] Error acquiring job:', err);
-        this.timer = setTimeout(() => this.tick(), this.options.pollIntervalMs);
-      });
-
-    // Reserve and fill every available worker slot without racing concurrent
-    // acquireNext() calls past maxConcurrency.
-    this.tick();
   }
 
   private async executeJob(job: Job): Promise<void> {
@@ -461,10 +468,16 @@ export class JobScheduler extends EventEmitter {
       }
 
       if (shouldFire) {
-        // 5 second lock window to prevent duplicate executions across workers in the same cron slot
-        const lockDuration = 5000;
+        const isNumericInterval =
+          !isNaN(intervalSec) && String(intervalSec) === task.pattern.trim();
+        const lockDuration = isNumericInterval
+          ? Math.max(1000, intervalSec * 1000 - 100)
+          : 60_000;
+        const slotBucket = isNumericInterval
+          ? task.pattern
+          : `${task.pattern}:${now - (now % 60000)}`;
         const acquired = await this.tryAcquireCronLock(
-          task.pattern,
+          slotBucket,
           lockDuration,
         );
         if (acquired) {

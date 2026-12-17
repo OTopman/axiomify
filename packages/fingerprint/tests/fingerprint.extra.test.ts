@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { signCookieValue } from '@axiomify/core';
 import { useFingerprint } from '../src';
 
 const setup = (options: any = {}) => {
@@ -40,10 +41,15 @@ describe('useFingerprint — extended paths', () => {
     expect(req.state.fingerprintData.serverId).toBeDefined();
   });
 
-  it('reads serverId from existing cookie instead of issuing a new one', async () => {
-    const hook = setup();
+  it('reads serverId from valid signed cookie instead of issuing a new one and rejects forged values', async () => {
+    const cookieSecret = 'fingerprint-test-secret-0123456789abcdef';
+    const hook = setup({ cookieSecret });
+    const signed = signCookieValue('existing-uuid', cookieSecret);
     const req = makeReq({
-      headers: { 'user-agent': 'ua', cookie: 'ax_fp_id=existing-uuid' },
+      headers: {
+        'user-agent': 'ua',
+        cookie: `ax_fp_id=${encodeURIComponent(signed)}`,
+      },
     });
     const res = makeRes();
     await hook(req, res);
@@ -51,6 +57,17 @@ describe('useFingerprint — extended paths', () => {
     expect(res.header).not.toHaveBeenCalledWith(
       'Set-Cookie',
       expect.anything(),
+    );
+
+    const tamperedReq = makeReq({
+      headers: { 'user-agent': 'ua', cookie: 'ax_fp_id=forged-id' },
+    });
+    const tamperedRes = makeRes();
+    await hook(tamperedReq, tamperedRes);
+    expect(tamperedReq.state.fingerprintData.serverId).not.toBe('forged-id');
+    expect(tamperedRes.header).toHaveBeenCalledWith(
+      'Set-Cookie',
+      expect.stringMatching(/^ax_fp_id=/),
     );
   });
 
@@ -170,12 +187,14 @@ describe('useFingerprint — extended paths', () => {
     expect(req.state.fingerprintData.ip).toBe('ip-omitted');
   });
 
-  it('correctly parses cookies with "=" in their values', async () => {
-    const hook = setup();
+  it('correctly parses signed cookies with "=" in their values and handles string[] cookie headers safely', async () => {
+    const cookieSecret = 'fingerprint-test-secret-equals';
+    const hook = setup({ cookieSecret });
+    const signed = signCookieValue('some=value=with=equals', cookieSecret);
     const req = makeReq({
       headers: {
         'user-agent': 'ua',
-        cookie: 'ax_fp_id=some=value=with=equals; other_cookie=xyz',
+        cookie: ['other_cookie=xyz', `ax_fp_id=${signed}`],
       },
     });
     const res = makeRes();
@@ -204,6 +223,12 @@ describe('useFingerprint — extended paths', () => {
     expect(res.header).toHaveBeenCalledWith(
       'Set-Cookie',
       expect.stringMatching(/^ax_fp_id=/),
+    );
+  });
+
+  it('rejects unsupported hash algorithms at plugin registration', () => {
+    expect(() => setup({ algorithm: 'not-a-real-hash' })).toThrow(
+      /Unsupported hash algorithm/,
     );
   });
 });

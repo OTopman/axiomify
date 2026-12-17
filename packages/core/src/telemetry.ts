@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import type { Axiomify } from './app';
 import { compiledStates } from './compiled';
@@ -6,16 +7,37 @@ import type { RouteDefinition } from './types';
 
 const telemetryRequestStorage = new AsyncLocalStorage<string>();
 
-const req = typeof require !== 'undefined' ? require : undefined;
+let cachedRequire: NodeRequire | undefined;
+function getRuntimeRequire(): NodeRequire | undefined {
+  if (cachedRequire) return cachedRequire;
+  if (typeof require === 'function') {
+    cachedRequire = require;
+    return cachedRequire;
+  }
+  const candidates = [
+    path.join(process.cwd(), 'package.json'),
+    ...(process.argv[1] ? [path.resolve(process.argv[1])] : []),
+  ];
+  for (const base of candidates) {
+    try {
+      cachedRequire = createRequire(base);
+      return cachedRequire;
+    } catch {
+      // Try next base path
+    }
+  }
+  return undefined;
+}
 
 function loadPackage(pkgName: string): any {
-  if (!req) {
+  const runtimeRequire = getRuntimeRequire();
+  if (!runtimeRequire) {
     throw new Error(
-      `[Axiomify Tracing] require is not defined. Tracing requires Node.js environment.`,
+      `[Axiomify Tracing] Module loader is unavailable. Tracing requires Node.js environment.`,
     );
   }
   try {
-    return req(pkgName);
+    return runtimeRequire(pkgName);
   } catch {
     throw new Error(
       `[Axiomify Tracing] Missing package "${pkgName}". Please run:\n` +
@@ -180,8 +202,13 @@ export function setupTelemetry(app: Axiomify) {
           },
         });
 
+        const reqSpan = req.state?.get('_otelSpan');
+        const activeParent = reqSpan
+          ? api.trace.setSpan(api.context.active(), reqSpan)
+          : api.context.active();
+
         return api.context.with(
-          api.trace.setSpan(api.context.active(), span),
+          api.trace.setSpan(activeParent, span),
           async () => {
             try {
               const ret = fn(req, res);
@@ -307,13 +334,44 @@ export function setupTelemetry(app: Axiomify) {
   // `(app as any).dispatcher`. This was fragile and broke if dispatcher was
   // refactored. The onRequest/onPostHandler hooks are the correct integration
   // points for cross-cutting concerns like tracing.
-  app.addHook('onRequest', (req: any, res: any) => {
+  // End spans idempotently across normal completion, errors, 404/405,
+  // early hook short-circuits, and aborted sockets so no spans leak.
+  const finishRequestSpan = (req: any, status: number, err?: unknown): void => {
+    if (!req?.state) return;
+    if (req.state.get('_otelSpanEnded')) return;
+    const span = req.state.get('_otelSpan');
+    if (!span) return;
+    req.state.set('_otelSpanEnded', true);
+
+    const startTime = req.state.get('_otelStartTime');
+    const duration = startTime != null ? performance.now() - startTime : 0;
+
+    span.setAttribute('http.status_code', status);
+    if (err instanceof Error) {
+      span.recordException(err);
+      span.setStatus({ code: api.SpanStatusCode.ERROR, message: err.message });
+    } else if (status >= 500) {
+      span.setStatus({ code: api.SpanStatusCode.ERROR });
+    }
+    span.end();
+
+    const routeLabel =
+      req.state.get('metricsRouteLabel') ||
+      req.state.get('_otelMatchedRoute') ||
+      '__unmatched__';
+    const labels = {
+      method: req.method,
+      route: String(routeLabel),
+      status: String(status),
+    };
+    requestCounter.add(1, labels);
+    durationHistogram.record(duration, labels);
+  };
+
+  app.addHook('onRequest', (req: any, _res: any) => {
     if (req.path.startsWith('/__studio/')) return;
 
     const requestId = req.id || '';
-    // Store the request ID in ALS so log emission can correlate it.
-    // We can't await the ALS run from a sync hook, so we use a secondary
-    // per-request store attached to req.state instead.
     if (req.state) req.state.set('_otelRequestId', requestId);
 
     const startTime = performance.now();
@@ -329,35 +387,45 @@ export function setupTelemetry(app: Axiomify) {
       },
     });
 
-    // Attach span to request state so onPostHandler can close it.
     if (req.state) {
       req.state.set('_otelSpan', span);
       req.state.set('_otelStartTime', startTime);
     }
   });
 
-  app.addHook('onPostHandler', (req: any, res: any) => {
-    if (!req.state) return;
-    const span = req.state.get('_otelSpan');
-    const startTime = req.state.get('_otelStartTime');
-    if (!span) return;
-
-    const duration = startTime != null ? performance.now() - startTime : 0;
-    const status = res.statusCode || 200;
-
-    span.setAttribute('http.status_code', status);
-    if (status >= 500) {
-      span.setStatus({ code: api.SpanStatusCode.ERROR });
+  app.addHook('onPreHandler', (req: any, _res: any, match: any) => {
+    if (
+      req?.state &&
+      match?.route?.path &&
+      !req.state.get('_otelMatchedRoute')
+    ) {
+      req.state.set('_otelMatchedRoute', String(match.route.path));
     }
-    span.end();
+  });
 
-    const labels = {
-      method: req.method,
-      route: (req.state && req.state.get('metricsRouteLabel')) || req.path,
-      status: String(status),
-    };
-    requestCounter.add(1, labels);
-    durationHistogram.record(duration, labels);
+  app.addHook('onPostHandler', (req: any, res: any, match: any) => {
+    if (
+      req?.state &&
+      match?.route?.path &&
+      !req.state.get('_otelMatchedRoute')
+    ) {
+      req.state.set('_otelMatchedRoute', String(match.route.path));
+    }
+    finishRequestSpan(req, res?.statusCode || 200);
+  });
+
+  app.addHook('onError', (err: any, req: any, res: any) => {
+    const status =
+      typeof err?.statusCode === 'number'
+        ? err.statusCode
+        : typeof err?.status === 'number'
+          ? err.status
+          : res?.statusCode || 500;
+    finishRequestSpan(req, status, err);
+  });
+
+  app.addHook('onClose', (req: any, res: any) => {
+    finishRequestSpan(req, res?.statusCode || 499);
   });
 
   // Wrap all pipelines currently registered
@@ -391,6 +459,16 @@ export function setupTelemetry(app: Axiomify) {
   };
 }
 
+function redactTelemetryLogText(text: string): string {
+  return text
+    .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '••••••••')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer ••••••••')
+    .replace(
+      /((?:password|secret|token|apiKey|api_key)\s*[:=]\s*["']?)[^\s"',}]+/gi,
+      '$1••••••••',
+    );
+}
+
 function instrumentOtelLogs(loggerProvider: any): void {
   const otelLogger = loggerProvider.getLogger('axiomify');
 
@@ -411,21 +489,23 @@ function instrumentOtelLogs(loggerProvider: any): void {
       try {
         let message = '';
         try {
-          message = args
-            .map((arg) => {
-              if (arg instanceof Error) {
-                return arg.stack || arg.message;
-              }
-              if (typeof arg === 'object' && arg !== null) {
-                try {
-                  return JSON.stringify(arg);
-                } catch {
-                  return String(arg);
+          message = redactTelemetryLogText(
+            args
+              .map((arg) => {
+                if (arg instanceof Error) {
+                  return arg.stack || arg.message;
                 }
-              }
-              return String(arg);
-            })
-            .join(' ');
+                if (typeof arg === 'object' && arg !== null) {
+                  try {
+                    return JSON.stringify(arg);
+                  } catch {
+                    return String(arg);
+                  }
+                }
+                return String(arg);
+              })
+              .join(' '),
+          );
         } catch {
           message = '[Unformattable Log Message]';
         }

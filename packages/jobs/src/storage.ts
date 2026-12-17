@@ -116,8 +116,50 @@ export class MemoryJobStorage implements JobStorage {
   }
 }
 
+export type SqlDialectName = 'postgres' | 'mysql' | 'sqlite';
+
+export interface SQLJobStorageOptions {
+  /** SQL dialect. Defaults to `'postgres'` unless auto-detected from client. */
+  dialect?: SqlDialectName;
+}
+
+interface SqlDialect {
+  readonly name: SqlDialectName;
+  param(index1Based: number): string;
+  q(ident: string): string;
+}
+
+const DIALECTS: Record<SqlDialectName, SqlDialect> = {
+  postgres: {
+    name: 'postgres',
+    param: (i) => `$${i}`,
+    q: (ident) => `"${ident}"`,
+  },
+  mysql: {
+    name: 'mysql',
+    param: () => `?`,
+    q: (ident) => `\`${ident}\``,
+  },
+  sqlite: {
+    name: 'sqlite',
+    param: () => `?`,
+    q: (ident) => `"${ident}"`,
+  },
+};
+
+function detectSqlDialect(client: any): SqlDialectName {
+  const ctorName = String(client?.constructor?.name ?? '').toLowerCase();
+  if (ctorName.includes('sqlite') || typeof client?.prepare === 'function') {
+    return 'sqlite';
+  }
+  if (ctorName.includes('mysql')) {
+    return 'mysql';
+  }
+  return 'postgres';
+}
+
 /**
- * 2. SQL Database Storage Adapter (reusing existing Prisma/Drizzle/pg client)
+ * 2. SQL Database Storage Adapter (PostgreSQL, MySQL, and SQLite)
  *
  * Expected table schema:
  * ```sql
@@ -130,20 +172,27 @@ export class MemoryJobStorage implements JobStorage {
  *   priority      INTEGER NOT NULL DEFAULT 0,
  *   "runAt"       BIGINT NOT NULL,
  *   attempts      INTEGER NOT NULL DEFAULT 0,
- *   "maxAttempts"  INTEGER NOT NULL DEFAULT 3,
+ *   "maxAttempts" INTEGER NOT NULL DEFAULT 3,
  *   error         TEXT,
- *   "lockedAt"     BIGINT,
+ *   "lockedAt"    BIGINT,
  *   "traceContext" TEXT
  * );
  * ```
  */
 export class SQLJobStorage implements JobStorage {
-  constructor(private client: any) {
+  private readonly dialect: SqlDialect;
+
+  constructor(
+    private client: any,
+    options: SQLJobStorageOptions = {},
+  ) {
     if (!client) {
       throw new Error(
         '[Axiomify Jobs] SQL client database instance is required.',
       );
     }
+    const dialectName = options.dialect ?? detectSqlDialect(client);
+    this.dialect = DIALECTS[dialectName];
   }
 
   private async executeQuery(sql: string, params: any[] = []): Promise<any[]> {
@@ -151,32 +200,54 @@ export class SQLJobStorage implements JobStorage {
     if (typeof this.client.$queryRawUnsafe === 'function') {
       return this.client.$queryRawUnsafe(sql, ...params);
     }
-    // 2. Drizzle client or raw Pg driver detection
+    // 2. better-sqlite3-style synchronous prepare()
+    if (typeof this.client.prepare === 'function') {
+      const stmt = this.client.prepare(sql);
+      if (stmt.reader || /^\s*SELECT\b|\bRETURNING\b/i.test(sql)) {
+        return stmt.all(...params);
+      }
+      stmt.run(...params);
+      return [];
+    }
+    // 3. Drizzle client or raw PG/MySQL driver detection
     if (typeof this.client.query === 'function') {
       const res = await this.client.query(sql, params);
-      return res.rows || res;
+      if (Array.isArray(res)) {
+        if (this.dialect.name === 'mysql') {
+          // mysql2 returns [rows, fields] for SELECT and [ResultSetHeader, undefined] for mutations
+          return Array.isArray(res[0]) ? res[0] : [];
+        }
+        return res;
+      }
+      return res?.rows || [];
     }
-    // 3. Simple execution fallback
+    // 4. Simple execution fallback
     if (typeof this.client.execute === 'function') {
       const res = await this.client.execute(sql, params);
-      return res.rows || res;
+      if (Array.isArray(res)) {
+        if (this.dialect.name === 'mysql') {
+          return Array.isArray(res[0]) ? res[0] : [];
+        }
+        return res;
+      }
+      return res?.rows || [];
     }
     throw new Error(
-      '[Axiomify Jobs] Unsupported database client interface. Make sure it supports .query(), .execute() or .$queryRawUnsafe()',
+      '[Axiomify Jobs] Unsupported database client interface. Make sure it supports .query(), .execute(), .prepare() or .$queryRawUnsafe()',
     );
   }
 
   public async save(job: Job): Promise<void> {
+    const d = this.dialect;
     const lockedVal = job.lockExpiresAt ?? job.lockedAt ?? null;
-    // Check if job exists using proper $1 parameter syntax
-    const checkSql = 'SELECT id FROM axiomify_jobs WHERE id = $1 LIMIT 1';
+    const checkSql = `SELECT id FROM axiomify_jobs WHERE id = ${d.param(1)} LIMIT 1`;
     const existing = await this.executeQuery(checkSql, [job.id]);
 
     if (existing && existing.length > 0) {
       const updateSql = `
         UPDATE axiomify_jobs 
-        SET status = $1, priority = $2, "runAt" = $3, attempts = $4, "maxAttempts" = $5, error = $6, "lockedAt" = $7, queue = $8
-        WHERE id = $9
+        SET status = ${d.param(1)}, priority = ${d.param(2)}, ${d.q('runAt')} = ${d.param(3)}, attempts = ${d.param(4)}, ${d.q('maxAttempts')} = ${d.param(5)}, error = ${d.param(6)}, ${d.q('lockedAt')} = ${d.param(7)}, queue = ${d.param(8)}
+        WHERE id = ${d.param(9)}
       `;
       await this.executeQuery(updateSql, [
         job.status,
@@ -194,18 +265,15 @@ export class SQLJobStorage implements JobStorage {
         ? JSON.stringify(job.traceContext)
         : null;
 
-      // Serialize traceContext into its own column
-      const payloadToSave = job.payload;
-
       const insertSql = `
-        INSERT INTO axiomify_jobs (id, queue, name, payload, status, priority, "runAt", attempts, "maxAttempts", error, "lockedAt", "traceContext")
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        INSERT INTO axiomify_jobs (id, queue, name, payload, status, priority, ${d.q('runAt')}, attempts, ${d.q('maxAttempts')}, error, ${d.q('lockedAt')}, ${d.q('traceContext')})
+        VALUES (${d.param(1)}, ${d.param(2)}, ${d.param(3)}, ${d.param(4)}, ${d.param(5)}, ${d.param(6)}, ${d.param(7)}, ${d.param(8)}, ${d.param(9)}, ${d.param(10)}, ${d.param(11)}, ${d.param(12)})
       `;
       await this.executeQuery(insertSql, [
         job.id,
         job.queue,
         job.name,
-        JSON.stringify(payloadToSave),
+        JSON.stringify(job.payload),
         job.status,
         job.priority,
         job.runAt,
@@ -219,8 +287,7 @@ export class SQLJobStorage implements JobStorage {
   }
 
   /**
-   * Atomically acquires the next pending job using a single UPDATE ... RETURNING statement.
-   * This eliminates the race condition from the previous SELECT + UPDATE approach.
+   * Atomically acquires the next pending job using dialect-appropriate locking.
    */
   public async acquireNext(
     queue: string,
@@ -228,22 +295,71 @@ export class SQLJobStorage implements JobStorage {
   ): Promise<Job | null> {
     const now = Date.now();
     const lockedAt = now + lockDurationMs;
+    const d = this.dialect;
 
-    // Single atomic statement: UPDATE ... WHERE id = (SELECT ... FOR UPDATE SKIP LOCKED) RETURNING *
-    const sql = `
-      UPDATE axiomify_jobs 
-      SET status = 'running', "lockedAt" = $1
-      WHERE id = (
-        SELECT id FROM axiomify_jobs
-        WHERE queue = $2 AND (status = 'pending' OR (status = 'running' AND "lockedAt" <= $3)) AND "runAt" <= $3
-        ORDER BY priority DESC, "runAt" ASC
+    let row: any;
+    if (d.name === 'postgres') {
+      const sql = `
+        UPDATE axiomify_jobs 
+        SET status = 'running', "lockedAt" = $1
+        WHERE id = (
+          SELECT id FROM axiomify_jobs
+          WHERE queue = $2 AND (status = 'pending' OR (status = 'running' AND "lockedAt" <= $3)) AND "runAt" <= $3
+          ORDER BY priority DESC, "runAt" ASC
+          LIMIT 1
+          FOR UPDATE SKIP LOCKED
+        )
+        RETURNING *
+      `;
+      const rows = await this.executeQuery(sql, [lockedAt, queue, now]);
+      row = rows?.[0];
+    } else if (d.name === 'sqlite') {
+      const sql = `
+        UPDATE axiomify_jobs
+        SET status = 'running', "lockedAt" = ?
+        WHERE id = (
+          SELECT id FROM axiomify_jobs
+          WHERE queue = ? AND (status = 'pending' OR (status = 'running' AND "lockedAt" <= ?)) AND "runAt" <= ?
+          ORDER BY priority DESC, "runAt" ASC
+          LIMIT 1
+        )
+        AND (status = 'pending' OR (status = 'running' AND "lockedAt" <= ?))
+        RETURNING *
+      `;
+      const rows = await this.executeQuery(sql, [
+        lockedAt,
+        queue,
+        now,
+        now,
+        now,
+      ]);
+      row = rows?.[0];
+    } else {
+      // MySQL 8+: MySQL disallows selecting from target table inside UPDATE WHERE subquery.
+      const selectSql = `
+        SELECT * FROM axiomify_jobs
+        WHERE queue = ? AND (status = 'pending' OR (status = 'running' AND \`lockedAt\` <= ?)) AND \`runAt\` <= ?
+        ORDER BY priority DESC, \`runAt\` ASC
         LIMIT 1
         FOR UPDATE SKIP LOCKED
-      )
-      RETURNING *
-    `;
-    const rows = await this.executeQuery(sql, [lockedAt, queue, now]);
-    const row = rows?.[0];
+      `;
+      const rows = await this.executeQuery(selectSql, [queue, now, now]);
+      const candidate = rows?.[0];
+      if (!candidate) return null;
+
+      const updateSql = `
+        UPDATE axiomify_jobs
+        SET status = 'running', \`lockedAt\` = ?
+        WHERE id = ? AND (status = 'pending' OR (status = 'running' AND \`lockedAt\` <= ?))
+      `;
+      await this.executeQuery(updateSql, [lockedAt, candidate.id, now]);
+      const verifyRows = await this.executeQuery(
+        "SELECT * FROM axiomify_jobs WHERE id = ? AND status = 'running' AND `lockedAt` = ?",
+        [candidate.id, lockedAt],
+      );
+      row = verifyRows?.[0];
+    }
+
     if (!row) return null;
 
     const rawPayload =
@@ -251,7 +367,6 @@ export class SQLJobStorage implements JobStorage {
     let payload = rawPayload;
     let traceContext = undefined;
 
-    // Try dedicated column first, then fall back to payload-embedded format
     if (row.traceContext) {
       traceContext =
         typeof row.traceContext === 'string'
@@ -278,7 +393,7 @@ export class SQLJobStorage implements JobStorage {
       priority: row.priority,
       runAt: Number(row.runAt),
       attempts: row.attempts,
-      maxAttempts: row.maxAttempts,
+      maxAttempts: row.maxAttempts ?? row.maxattempts,
       error: row.error,
       lockedAt,
       lockExpiresAt: lockedAt,
@@ -287,7 +402,8 @@ export class SQLJobStorage implements JobStorage {
   }
 
   public async complete(id: string): Promise<void> {
-    const sql = `UPDATE axiomify_jobs SET status = 'completed', "lockedAt" = NULL WHERE id = $1`;
+    const d = this.dialect;
+    const sql = `UPDATE axiomify_jobs SET status = 'completed', ${d.q('lockedAt')} = NULL WHERE id = ${d.param(1)}`;
     await this.executeQuery(sql, [id]);
   }
 
@@ -296,39 +412,39 @@ export class SQLJobStorage implements JobStorage {
     error: string,
     retryInMs?: number,
   ): Promise<void> {
+    const d = this.dialect;
     const now = Date.now();
-    const selectSql =
-      'SELECT attempts, "maxAttempts" FROM axiomify_jobs WHERE id = $1';
+    const selectSql = `SELECT attempts, ${d.q('maxAttempts')} FROM axiomify_jobs WHERE id = ${d.param(1)}`;
     const rows = await this.executeQuery(selectSql, [id]);
     const row = rows?.[0];
     if (!row) return;
 
-    const attempts =
-      ((row.attempts ?? row.maxattempts !== undefined) ? row.attempts : 0) + 1;
-    const maxAttempts = row.maxAttempts ?? row.maxattempts;
+    const attempts = Number(row.attempts ?? 0) + 1;
+    const maxAttempts = Number(row.maxAttempts ?? row.maxattempts ?? 3);
 
     if (attempts < maxAttempts && retryInMs !== undefined) {
       const runAt = now + retryInMs;
       const sql = `
         UPDATE axiomify_jobs 
-        SET status = 'pending', attempts = $1, error = $2, "runAt" = $3, "lockedAt" = NULL 
-        WHERE id = $4
+        SET status = 'pending', attempts = ${d.param(1)}, error = ${d.param(2)}, ${d.q('runAt')} = ${d.param(3)}, ${d.q('lockedAt')} = NULL 
+        WHERE id = ${d.param(4)}
       `;
       await this.executeQuery(sql, [attempts, error, runAt, id]);
     } else {
       const sql = `
         UPDATE axiomify_jobs 
-        SET status = 'failed', attempts = $1, error = $2, "lockedAt" = NULL 
-        WHERE id = $3
+        SET status = 'failed', attempts = ${d.param(1)}, error = ${d.param(2)}, ${d.q('lockedAt')} = NULL 
+        WHERE id = ${d.param(3)}
       `;
       await this.executeQuery(sql, [attempts, error, id]);
     }
   }
 
   public async getJobs(queue?: string): Promise<Job[]> {
+    const d = this.dialect;
     const sql = queue
-      ? 'SELECT * FROM axiomify_jobs WHERE queue = $1 ORDER BY "runAt" DESC'
-      : 'SELECT * FROM axiomify_jobs ORDER BY "runAt" DESC';
+      ? `SELECT * FROM axiomify_jobs WHERE queue = ${d.param(1)} ORDER BY ${d.q('runAt')} DESC`
+      : `SELECT * FROM axiomify_jobs ORDER BY ${d.q('runAt')} DESC`;
     const rows = await this.executeQuery(sql, queue ? [queue] : []);
 
     return (rows || []).map((row) => {
@@ -375,6 +491,29 @@ export class SQLJobStorage implements JobStorage {
 
   public async clear(): Promise<void> {
     await this.executeQuery('DELETE FROM axiomify_jobs');
+  }
+
+  public async purge(olderThanMs?: number): Promise<number> {
+    const d = this.dialect;
+    if (olderThanMs === undefined) {
+      const rows = await this.executeQuery(
+        `SELECT COUNT(*) AS cnt FROM axiomify_jobs WHERE status IN ('completed', 'failed')`,
+      );
+      await this.executeQuery(
+        `DELETE FROM axiomify_jobs WHERE status IN ('completed', 'failed')`,
+      );
+      return Number(rows?.[0]?.cnt ?? 0);
+    }
+    const cutoff = Date.now() - olderThanMs;
+    const rows = await this.executeQuery(
+      `SELECT COUNT(*) AS cnt FROM axiomify_jobs WHERE status IN ('completed', 'failed') AND ${d.q('runAt')} <= ${d.param(1)}`,
+      [cutoff],
+    );
+    await this.executeQuery(
+      `DELETE FROM axiomify_jobs WHERE status IN ('completed', 'failed') AND ${d.q('runAt')} <= ${d.param(1)}`,
+      [cutoff],
+    );
+    return Number(rows?.[0]?.cnt ?? 0);
   }
 }
 
@@ -434,7 +573,9 @@ export class RedisJobStorage implements JobStorage {
 
   private async zrem(key: string, member: string): Promise<void> {
     const fn = this.client.zrem || this.client.zRem || this.client.ZREM;
-    await fn.call(this.client, key, member);
+    if (typeof fn === 'function') {
+      await fn.call(this.client, key, member);
+    }
   }
 
   private async zrangebyscore(
@@ -460,20 +601,30 @@ export class RedisJobStorage implements JobStorage {
    * Falls back to tracked set deletion if SCAN is not available.
    */
   private async scanAndDelete(pattern: string): Promise<void> {
+    if (typeof this.client.scanIterator === 'function') {
+      try {
+        for await (const k of this.client.scanIterator({
+          MATCH: pattern,
+          COUNT: 100,
+        })) {
+          if (typeof k === 'string') {
+            await this.del(k);
+          }
+        }
+      } catch {
+        // Best-effort cleanup
+      }
+      return;
+    }
+
     const scanFn = this.client.scan || this.client.SCAN;
     if (typeof scanFn !== 'function') {
-      // SCAN not available — fall back to tracked sets only (already handled by caller)
       return;
     }
 
     let cursor: string | number = '0';
     do {
       try {
-        // Handle both ioredis (returns [cursor, keys]) and node-redis v4 (returns { cursor, keys }) styles
-        if (typeof this.client.scanIterator === 'function') {
-          // node-redis v4 iterator style — just break and use tracked sets
-          return;
-        }
         const result = await scanFn.call(
           this.client,
           cursor,
@@ -541,16 +692,24 @@ export class RedisJobStorage implements JobStorage {
         job.runAt,
         job.id,
       );
+      await this.zrem(`axiomify:queue:${job.queue}:running_zset`, job.id);
+    } else if (job.status === 'running') {
+      await this.zrem(`axiomify:queue:${job.queue}:pending_zset`, job.id);
+      if (job.lockExpiresAt !== undefined) {
+        await this.zadd(
+          `axiomify:queue:${job.queue}:running_zset`,
+          job.lockExpiresAt,
+          job.id,
+        );
+      }
     } else {
       await this.zrem(`axiomify:queue:${job.queue}:pending_zset`, job.id);
+      await this.zrem(`axiomify:queue:${job.queue}:running_zset`, job.id);
     }
   }
 
   /**
-   * Acquires the next pending job atomically using a Lua script.
-   * The Lua script performs the check-and-lock in a single atomic Redis operation.
-   * If Lua eval is not available, throws an error instead of falling back to
-   * a non-atomic (racy) GET+SET pattern.
+   * Acquires the next pending job (or expired running job) atomically using Lua.
    */
   public async acquireNext(
     queue: string,
@@ -558,6 +717,30 @@ export class RedisJobStorage implements JobStorage {
   ): Promise<Job | null> {
     const now = Date.now();
     const pendingZsetKey = `axiomify:queue:${queue}:pending_zset`;
+    const runningZsetKey = `axiomify:queue:${queue}:running_zset`;
+
+    // Reclaim expired running jobs from crashed workers (lockExpiresAt <= now)
+    const expiredIds = await this.zrangebyscore(runningZsetKey, 0, now);
+    if (expiredIds && expiredIds.length > 0) {
+      const expRaw = await this.mget(
+        expiredIds.map((id) => `axiomify:job:${id}`),
+      );
+      for (const raw of expRaw) {
+        if (!raw) continue;
+        try {
+          const stale = JSON.parse(raw) as Job;
+          const lockExp = stale.lockExpiresAt ?? stale.lockedAt ?? 0;
+          if (stale.status === 'running' && lockExp <= now) {
+            stale.status = 'pending';
+            stale.lockedAt = undefined;
+            stale.lockExpiresAt = undefined;
+            await this.save(stale);
+          }
+        } catch {
+          // Ignore corrupt entry
+        }
+      }
+    }
 
     const jobIds = await this.zrangebyscore(pendingZsetKey, 0, now);
     if (!jobIds || jobIds.length === 0) return null;
@@ -590,7 +773,6 @@ export class RedisJobStorage implements JobStorage {
 
     const lockedAt = now + lockDurationMs;
 
-    // Try each candidate with atomic Lua locking until one succeeds
     const evalFn = this.client.eval || this.client.EVAL;
     if (typeof evalFn !== 'function') {
       throw new Error(
@@ -609,6 +791,7 @@ export class RedisJobStorage implements JobStorage {
         job.lockedAt = tonumber(ARGV[1])
         redis.call('SET', KEYS[1], cjson.encode(job))
         redis.call('ZREM', KEYS[2], job.id)
+        redis.call('ZADD', KEYS[3], tonumber(ARGV[1]), job.id)
         return cjson.encode(job)
       end
       return nil
@@ -622,26 +805,43 @@ export class RedisJobStorage implements JobStorage {
           result = await evalFn.call(
             this.client,
             lockScript,
-            2,
+            3,
             lockKey,
             pendingZsetKey,
+            runningZsetKey,
             lockedAt.toString(),
             now.toString(),
           );
-        } else {
-          result = await evalFn.call(this.client, {
-            script: lockScript,
-            keys: [lockKey, pendingZsetKey],
+        } else if (
+          typeof this.client.sendCommand === 'function' ||
+          typeof this.client.scanIterator === 'function'
+        ) {
+          // node-redis v4 takes eval(script, { keys, arguments })
+          result = await evalFn.call(this.client, lockScript, {
+            keys: [lockKey, pendingZsetKey, runningZsetKey],
             arguments: [lockedAt.toString(), now.toString()],
           });
+        } else {
+          // Legacy 1-arg object mock or unknown client shape: try 1-arg first,
+          // then fall back to node-redis v4 2-arg form on error.
+          try {
+            result = await evalFn.call(this.client, {
+              script: lockScript,
+              keys: [lockKey, pendingZsetKey, runningZsetKey],
+              arguments: [lockedAt.toString(), now.toString()],
+            });
+          } catch {
+            result = await evalFn.call(this.client, lockScript, {
+              keys: [lockKey, pendingZsetKey, runningZsetKey],
+              arguments: [lockedAt.toString(), now.toString()],
+            });
+          }
         }
 
         if (result) {
           return JSON.parse(result) as Job;
         }
-        // This candidate was already acquired by another worker — try next
       } catch {
-        // Lua error for this candidate — try next
         continue;
       }
     }
@@ -656,8 +856,10 @@ export class RedisJobStorage implements JobStorage {
     const job = JSON.parse(raw) as Job;
     job.status = 'completed';
     job.lockedAt = undefined;
+    job.lockExpiresAt = undefined;
     await this.set(key, JSON.stringify(job));
     await this.zrem(`axiomify:queue:${job.queue}:pending_zset`, id);
+    await this.zrem(`axiomify:queue:${job.queue}:running_zset`, id);
   }
 
   public async fail(
@@ -673,6 +875,8 @@ export class RedisJobStorage implements JobStorage {
     job.attempts += 1;
     job.error = error;
     job.lockedAt = undefined;
+    job.lockExpiresAt = undefined;
+    await this.zrem(`axiomify:queue:${job.queue}:running_zset`, id);
 
     if (job.attempts < job.maxAttempts && retryInMs !== undefined) {
       job.status = 'pending';
@@ -688,6 +892,38 @@ export class RedisJobStorage implements JobStorage {
       await this.set(key, JSON.stringify(job));
       await this.zrem(`axiomify:queue:${job.queue}:pending_zset`, id);
     }
+  }
+
+  public async purge(olderThanMs?: number): Promise<number> {
+    const ids = await this.smembers('axiomify:jobs:all');
+    if (!ids || ids.length === 0) return 0;
+
+    const now = Date.now();
+    const raw = await this.mget(ids.map((id) => `axiomify:job:${id}`));
+    let removed = 0;
+
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      const item = raw[i];
+      if (!item) {
+        await this.srem('axiomify:jobs:all', id);
+        continue;
+      }
+      try {
+        const job = JSON.parse(item) as Job;
+        if (job.status === 'completed' || job.status === 'failed') {
+          if (olderThanMs === undefined || now - job.runAt >= olderThanMs) {
+            await this.del(`axiomify:job:${id}`);
+            await this.srem('axiomify:jobs:all', id);
+            await this.srem(`axiomify:queue:${job.queue}:jobs`, id);
+            removed++;
+          }
+        }
+      } catch {
+        // Ignore corrupt entries
+      }
+    }
+    return removed;
   }
 
   public async getJobs(queue?: string): Promise<Job[]> {

@@ -1,9 +1,17 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { AxiomifyVault } from './index';
 
-export const vaultContext = new AsyncLocalStorage<string>();
-if (!(globalThis as any)._axiomifyVaultContext) {
-  (globalThis as any)._axiomifyVaultContext = vaultContext;
+const VAULT_ALS_SYMBOL = Symbol.for('axiomify.vault.context.v1');
+const globalRef = globalThis as Record<string | symbol, unknown>;
+
+export const vaultContext: AsyncLocalStorage<string> =
+  (globalRef[VAULT_ALS_SYMBOL] as AsyncLocalStorage<string> | undefined) ??
+  (globalRef._axiomifyVaultContext as AsyncLocalStorage<string> | undefined) ??
+  new AsyncLocalStorage<string>();
+
+globalRef[VAULT_ALS_SYMBOL] = vaultContext;
+if (!globalRef._axiomifyVaultContext) {
+  globalRef._axiomifyVaultContext = vaultContext;
 }
 
 /**

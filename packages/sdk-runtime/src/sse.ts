@@ -15,7 +15,7 @@ export class SseClient {
   constructor(
     private url: string,
     private options: SseOptions = {},
-  ) {}
+  ) { }
 
   connect(): void {
     if (this.active) return;
@@ -63,42 +63,58 @@ export class SseClient {
 
         const decoder = new TextDecoder();
         let buffer = '';
+        let currentEvent = 'message';
+        let currentData = '';
+
+        const processLine = (line: string) => {
+          const trimmed = line.replace(/\r$/, '');
+          if (!trimmed) {
+            if (currentData) {
+              this.options.onMessage?.(currentEvent, currentData.trim());
+              currentData = '';
+              currentEvent = 'message';
+            }
+            return;
+          }
+
+          if (trimmed.startsWith(':')) return; // Comment
+
+          const colonIdx = trimmed.indexOf(':');
+          if (colonIdx === -1) return;
+
+          const key = trimmed.slice(0, colonIdx).trim();
+          const rawVal = trimmed.slice(colonIdx + 1);
+          const val = rawVal.startsWith(' ') ? rawVal.slice(1) : rawVal;
+
+          if (key === 'event') {
+            currentEvent = val;
+          } else if (key === 'data') {
+            currentData += val + '\n';
+          }
+        };
 
         while (this.active) {
           const { value, done } = await reader.read();
-          if (done) break;
+          if (done) {
+            buffer += decoder.decode();
+            if (buffer.length > 0) {
+              processLine(buffer);
+              buffer = '';
+            }
+            if (currentData) {
+              this.options.onMessage?.(currentEvent, currentData.trim());
+              currentData = '';
+              currentEvent = 'message';
+            }
+            break;
+          }
 
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split('\n');
           buffer = lines.pop() || ''; // Keep partial line in buffer
 
-          let currentEvent = 'message';
-          let currentData = '';
-
           for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed) {
-              if (currentData) {
-                this.options.onMessage?.(currentEvent, currentData.trim());
-                currentData = '';
-                currentEvent = 'message';
-              }
-              continue;
-            }
-
-            if (trimmed.startsWith(':')) continue; // Comment
-
-            const colonIdx = trimmed.indexOf(':');
-            if (colonIdx === -1) continue;
-
-            const key = trimmed.slice(0, colonIdx).trim();
-            const val = trimmed.slice(colonIdx + 1).trim();
-
-            if (key === 'event') {
-              currentEvent = val;
-            } else if (key === 'data') {
-              currentData += val + '\n';
-            }
+            processLine(line);
           }
         }
       } catch (err: any) {

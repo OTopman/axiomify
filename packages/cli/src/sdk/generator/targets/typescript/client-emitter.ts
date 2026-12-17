@@ -4,18 +4,27 @@
  * Generates the main HTTP client class with typed methods for every endpoint.
  */
 import type {
-  IRSchema,
   IREndpoint,
-  IRTypeRef,
   IREventContract,
+  IRSchema,
+  IRTypeRef,
 } from '../../../ir/types';
 import { Emitter } from '../../emitter';
+import {
+  assertSafeIdentifier,
+  escapeDocComment,
+  escapeSingleQuoted,
+  escapeTemplateLiteral,
+  toSafeMethodIdent,
+} from '../../sanitize';
 
 export class TsClientEmitter {
   constructor(
     private schema: IRSchema,
     private className: string = 'ApiClient',
-  ) {}
+  ) {
+    assertSafeIdentifier(className, 'className', 'js');
+  }
 
   emitAll(): string {
     const emitter = new Emitter();
@@ -66,11 +75,20 @@ export class TsClientEmitter {
                 emitter.line(
                   `const wsBase = this.config.baseUrl.replace(/^http/, 'ws');`,
                 );
-                let pathExpr = channelName;
+                let pathExpr = escapeTemplateLiteral(channelName);
                 for (const p of params) {
+                  const access = isValidIdentifier(p)
+                    ? `.${p}`
+                    : `['${escapeSingleQuoted(p)}']`;
                   pathExpr = pathExpr
-                    .replace(`{${p}}`, `\${params.${p}}`)
-                    .replace(`:${p}`, `\${params.${p}}`);
+                    .replace(
+                      `{${p}}`,
+                      `\${encodeURIComponent(String(params${access}))}`,
+                    )
+                    .replace(
+                      `:${p}`,
+                      `\${encodeURIComponent(String(params${access}))}`,
+                    );
                 }
                 emitter.line(
                   `return new ${clientClassName}(\`\${wsBase}${pathExpr}\`, options);`,
@@ -245,15 +263,16 @@ export class TsClientEmitter {
   private emitMethod(emitter: Emitter, ep: IREndpoint): void {
     if (ep.description || ep.summary) {
       emitter.line('/**');
-      if (ep.summary) emitter.line(` * ${ep.summary}`);
+      if (ep.summary) emitter.line(` * ${escapeDocComment(ep.summary)}`);
       if (ep.description) {
-        for (const l of ep.description.split('\n')) emitter.line(` * ${l}`);
+        for (const l of escapeDocComment(ep.description).split('\n'))
+          emitter.line(` * ${l}`);
       }
       if (ep.deprecated) emitter.line(' * @deprecated');
       emitter.line(' */');
     }
 
-    const methodName = ep.operationId;
+    const methodName = toSafeMethodIdent(ep.operationId);
     const reqType = this.buildRequestType(ep);
     const resType = this.buildResponseType(ep);
 
@@ -264,24 +283,34 @@ export class TsClientEmitter {
     methodSignature += `): Promise<${resType}> {`;
 
     emitter.block(methodSignature, `}`, () => {
-      const method = ep.method?.toUpperCase() || 'GET';
-      const pathTemplate = ep.path || '/';
-
-      // Build path with replacements
-      const pathExpr = `\`${pathTemplate.replace(/\{([^}]+)\}/g, '${request.$1}')}\``;
-
-      let reqOpts = `method: '${method}', path: ${pathExpr}`;
+      const method =
+        (ep.method?.toUpperCase() || 'GET').replace(/[^A-Z]/g, '') || 'GET';
+      const pathTemplate = escapeTemplateLiteral(ep.path || '/');
 
       const isValidTSIdentifier = (name: string) =>
         /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(name);
 
+      // Build path with encoded replacements
+      const pathExpr = `\`${pathTemplate.replace(
+        /\{([^}]+)\}/g,
+        (_m, rawName: string) => {
+          const accessStr = isValidTSIdentifier(rawName)
+            ? `.${rawName}`
+            : `['${escapeSingleQuoted(rawName)}']`;
+          return `\${encodeURIComponent(String(request${accessStr}))}`;
+        },
+      )}\``;
+
+      let reqOpts = `method: '${method}', path: ${pathExpr}`;
+
       if (ep.queryParams.length > 0) {
         reqOpts += `, query: {`;
         for (const q of ep.queryParams) {
-          const propStr = isValidTSIdentifier(q.name) ? q.name : `'${q.name}'`;
+          const safeQ = escapeSingleQuoted(q.name);
+          const propStr = isValidTSIdentifier(q.name) ? q.name : `'${safeQ}'`;
           const accessStr = isValidTSIdentifier(q.name)
             ? `.${q.name}`
-            : `['${q.name}']`;
+            : `['${safeQ}']`;
           reqOpts += ` ${propStr}: request${accessStr},`;
         }
         reqOpts += ` }`;
@@ -294,10 +323,11 @@ export class TsClientEmitter {
       if (ep.headerParams.length > 0) {
         reqOpts += `, headers: {`;
         for (const header of ep.headerParams) {
+          const safeH = escapeSingleQuoted(header.name);
           const accessStr = isValidTSIdentifier(header.name)
             ? `.${header.name}`
-            : `['${header.name}']`;
-          reqOpts += ` ...(request${accessStr} !== undefined ? { '${header.name}': String(request${accessStr}) } : {}),`;
+            : `['${safeH}']`;
+          reqOpts += ` ...(request${accessStr} !== undefined ? { '${safeH}': String(request${accessStr}) } : {}),`;
         }
         reqOpts += ` }`;
       }
@@ -309,7 +339,9 @@ export class TsClientEmitter {
   private buildRequestType(ep: IREndpoint): string | null {
     const props: string[] = [];
     const formatProp = (name: string) =>
-      /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(name) ? name : `'${name}'`;
+      /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(name)
+        ? name
+        : `'${escapeSingleQuoted(name)}'`;
 
     for (const p of ep.pathParams)
       props.push(
@@ -360,6 +392,10 @@ export class TsClientEmitter {
     if (ref.nullable) t = `${t} | null`;
     return t;
   }
+}
+
+function isValidIdentifier(name: string): boolean {
+  return /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(name);
 }
 
 function toClassName(channel: string): string {

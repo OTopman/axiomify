@@ -55,7 +55,7 @@ function pathToFilename(routePath: string): string {
   return cleaned || 'root';
 }
 
-function generateRouteSource(
+export function generateRouteSource(
   method: string,
   routePath: string,
   opts: ScaffoldRouteOptions,
@@ -70,21 +70,21 @@ function generateRouteSource(
     plugins.push('requireAuth');
     extraImports.push(
       `import { createAuthPlugin } from '@axiomify/auth';\n\n` +
-        `const requireAuth = createAuthPlugin({\n` +
-        `  secret: process.env.JWT_SECRET!,\n` +
-        `});`,
+      `const requireAuth = createAuthPlugin({\n` +
+      `  secret: process.env.JWT_SECRET!,\n` +
+      `});`,
     );
   }
   if (opts.rateLimit) {
     plugins.push('limiter');
     extraImports.push(
       `import { createRateLimitPlugin, MemoryStore } from '@axiomify/rate-limit';\n\n` +
-        `// Replace MemoryStore with RedisStore for multi-process / multi-host.\n` +
-        `const limiter = createRateLimitPlugin({\n` +
-        `  windowMs: 60_000,\n` +
-        `  max: 100,\n` +
-        `  store: new MemoryStore(),\n` +
-        `});`,
+      `// Replace MemoryStore with RedisStore for multi-process / multi-host.\n` +
+      `const limiter = createRateLimitPlugin({\n` +
+      `  windowMs: 60_000,\n` +
+      `  max: 100,\n` +
+      `  store: new MemoryStore(),\n` +
+      `});`,
     );
   }
 
@@ -104,9 +104,9 @@ function generateRouteSource(
       `    path: '${routePath}',`,
       paramKeys.length > 0
         ? `    schema: {\n` +
-          `      params: z.object({ ${paramKeys.map((k) => `${k}: z.string()`).join(', ')} }),\n` +
-          `      // Define your message shape here — runtime-validated on every incoming frame.\n` +
-          `      message: z.object({\n        text: z.string(),\n      }),\n    },`
+        `      params: z.object({ ${paramKeys.map((k) => `${k}: z.string()`).join(', ')} }),\n` +
+        `      // Define your message shape here — runtime-validated on every incoming frame.\n` +
+        `      message: z.object({\n        text: z.string(),\n      }),\n    },`
         : `    schema: {\n      // Define your message shape here — runtime-validated on every incoming frame.\n      message: z.object({\n        text: z.string(),\n      }),\n    },`,
       plugins.length > 0 ? `    plugins: [${plugins.join(', ')}],` : '',
       `    open: (client, _req) => {`,
@@ -150,10 +150,10 @@ function generateRouteSource(
       ? `      body: z.object({\n        // TODO — define request body shape\n      }),`
       : '',
     `      // response: z.object({ /* response shape */ }),`,
-    `    },`,
     `      // OpenAPI metadata (tags, summary, operationId etc.) lives in schema: too`,
     `      tags: ['${pathToFilename(routePath).split('-')[0] || 'general'}'],`,
-    `      summary: '${method} ${routePath}',`,
+    `      summary: '${method} ${routePath.replace(/['\\\r\n]/g, '')}',`,
+    `    },`,
     plugins.length > 0 ? `    plugins: [${plugins.join(', ')}],` : '',
     `    handler: async (${paramKeys.length > 0 || method !== 'GET' ? 'req' : '_req'}, res) => {`,
     method === 'POST'
@@ -213,7 +213,7 @@ export async function scaffoldRoute(
   if (exists && !opts.force) {
     console.log(
       `${symbols.warn} ${pc.yellow('Already exists:')} ${path.relative(process.cwd(), fileAbs)}\n` +
-        `   Pass ${pc.cyan('--force')} to overwrite, or pick a different path.`,
+      `   Pass ${pc.cyan('--force')} to overwrite, or pick a different path.`,
     );
     return;
   }
@@ -229,10 +229,10 @@ export async function scaffoldRoute(
   console.log(pc.dim('  Next steps:'));
   console.log(
     `    1. Wire it into your entry file:\n` +
-      pc.dim(
-        `         import { registerRoute } from './routes/${pathToFilename(routePath)}';\n`,
-      ) +
-      pc.dim(`         registerRoute(app);`),
+    pc.dim(
+      `         import { registerRoute } from './routes/${pathToFilename(routePath)}';\n`,
+    ) +
+    pc.dim(`         registerRoute(app);`),
   );
   console.log(
     `    2. Fill in the TODOs in ${pc.cyan(path.relative(process.cwd(), fileAbs))}.`,

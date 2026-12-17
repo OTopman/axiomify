@@ -408,6 +408,30 @@ describe('@axiomify/sdk-runtime tests', () => {
         'Failed to fetch OAuth2 token: 401',
       );
     });
+
+    it('OAuth2BearerProvider deduplicates concurrent token refresh requests (singleflight)', async () => {
+      const fetchMock = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          access_token: 'single-flight-jwt',
+          expires_in: 60,
+        }),
+      });
+      globalThis.fetch = fetchMock;
+
+      const prov = new OAuth2BearerProvider('http://auth', 'id', 'secret');
+      const [t1, t2, t3] = await Promise.all([
+        prov.getToken(),
+        prov.getToken(),
+        prov.getToken(),
+      ]);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(t1).toBe('Bearer single-flight-jwt');
+      expect(t2).toBe('Bearer single-flight-jwt');
+      expect(t3).toBe('Bearer single-flight-jwt');
+    });
   });
 
   // 7. interceptors.ts Tests
@@ -561,6 +585,55 @@ describe('@axiomify/sdk-runtime tests', () => {
       const p = withRetry(task, { baseDelayMs: 0, maxRetries: 2 });
       await expect(p).rejects.toThrow('Timeout');
       expect(task).toHaveBeenCalledTimes(3); // Initial try + 2 retries
+    });
+
+    it('does not retry 409 Conflict and skips POST retries unless Idempotency-Key is set', async () => {
+      const postTask = vi.fn().mockImplementation(async () => {
+        const err = new Error('Server error');
+        (err as any).status = 502;
+        throw err;
+      });
+      await expect(
+        withRetry(
+          postTask,
+          { baseDelayMs: 0, maxRetries: 2 },
+          { method: 'POST' },
+        ),
+      ).rejects.toThrow('Server error');
+      expect(postTask).toHaveBeenCalledTimes(1);
+
+      let postAttempt = 0;
+      const idempotentPostTask = vi.fn().mockImplementation(async () => {
+        postAttempt++;
+        if (postAttempt === 1) {
+          const err = new Error('Retryable');
+          (err as any).status = 502;
+          throw err;
+        }
+        return 'ok';
+      });
+      await expect(
+        withRetry(
+          idempotentPostTask,
+          { baseDelayMs: 0, maxRetries: 2 },
+          { method: 'POST', headers: { 'Idempotency-Key': 'key-1' } },
+        ),
+      ).resolves.toBe('ok');
+      expect(idempotentPostTask).toHaveBeenCalledTimes(2);
+
+      const conflictTask = vi.fn().mockImplementation(async () => {
+        const err = new Error('Conflict');
+        (err as any).status = 409;
+        throw err;
+      });
+      await expect(
+        withRetry(
+          conflictTask,
+          { baseDelayMs: 0, maxRetries: 2 },
+          { method: 'GET' },
+        ),
+      ).rejects.toThrow('Conflict');
+      expect(conflictTask).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -1248,6 +1321,74 @@ describe('@axiomify/sdk-runtime tests', () => {
         expect(fetchOpts.headers.get('X-Custom-Header')).toBe('custom-value');
         expect(fetchOpts.body).toBe(formData);
       }
+    });
+
+    it('rejects cross-origin request.path SSRF overrides and preserves baseUrl pathnames', async () => {
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: async () => ({ ok: true }),
+      });
+
+      const client = new BaseClient({
+        baseUrl: 'https://api.example.com/v1',
+        circuitBreakerConfig: { failureThreshold: 2 },
+        fetch: mockFetch,
+      });
+
+      await client.request({ path: '/users', method: 'GET' });
+      expect(mockFetch.mock.calls[0][0]).toBe(
+        'https://api.example.com/v1/users',
+      );
+
+      await expect(
+        client.request({
+          path: 'https://evil.example.com/steal',
+          method: 'GET',
+        }),
+      ).rejects.toThrow('Blocked cross-origin request path');
+
+      await expect(
+        client.request({ path: '//evil.example.com/steal', method: 'GET' }),
+      ).rejects.toThrow('Blocked cross-origin request path');
+    });
+
+    it('preserves SSE event state across split stream chunks', async () => {
+      const chunks = [
+        new TextEncoder().encode('event: custom-evt\n'),
+        new TextEncoder().encode('data: {"ok":true}\n\n'),
+      ];
+      let idx = 0;
+      globalThis.fetch = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        body: {
+          getReader: () => ({
+            read: async () => {
+              if (idx < chunks.length) {
+                return { value: chunks[idx++], done: false };
+              }
+              return { value: undefined, done: true };
+            },
+          }),
+        },
+      });
+
+      const messages: Array<{ event: string; data: string }> = [];
+      let sse: SseClient;
+      await new Promise<void>((resolve) => {
+        sse = new SseClient('https://api.example.com/events', {
+          onMessage: (event, data) => {
+            messages.push({ event, data });
+            sse.disconnect();
+            resolve();
+          },
+        });
+        sse.connect();
+      });
+
+      expect(messages).toEqual([{ event: 'custom-evt', data: '{"ok":true}' }]);
     });
   });
 });

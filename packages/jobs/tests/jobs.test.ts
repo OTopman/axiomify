@@ -1083,9 +1083,13 @@ describe('Axiomify Distributed Jobs', () => {
     });
     await scheduler.enqueue('throw-string-notrace', {});
     scheduler.start();
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    const deadline2 = Date.now() + 3000;
+    let jobs = await storage.getJobs();
+    while (jobs[0]?.status !== 'failed' && Date.now() < deadline2) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      jobs = await storage.getJobs();
+    }
     await scheduler.stop();
-    const jobs = await storage.getJobs();
     expect(jobs[0].status).toBe('failed');
     expect(jobs[0].error).toBe('no-trace-string-error');
     setTracingEnabledForTesting(true);
@@ -3131,5 +3135,154 @@ describe('Axiomify Distributed Jobs', () => {
     const storage = new MemoryJobStorage();
     await expect(storage.complete('non-existent')).resolves.not.toThrow();
     await expect(storage.fail('non-existent', 'err')).resolves.not.toThrow();
+  });
+
+  it('supports MySQL and SQLite SQLJobStorage dialects and purge()', async () => {
+    const mysqlQueries: Array<{ sql: string; params: any[] }> = [];
+    const mockMysql = {
+      query: vi.fn(async (sql: string, params: any[] = []) => {
+        mysqlQueries.push({ sql, params });
+        if (sql.includes('SELECT COUNT(*)')) return [[{ cnt: 2 }], []];
+        if (sql.includes('FOR UPDATE SKIP LOCKED')) {
+          return [
+            [
+              {
+                id: 'm1',
+                queue: 'q',
+                name: 'n',
+                payload: '{}',
+                priority: 1,
+                runAt: 100,
+                attempts: 0,
+                maxAttempts: 3,
+              },
+            ],
+            [],
+          ];
+        }
+        if (sql.includes("status = 'running'")) {
+          return [
+            [
+              {
+                id: 'm1',
+                queue: 'q',
+                name: 'n',
+                payload: '{}',
+                priority: 1,
+                runAt: 100,
+                attempts: 0,
+                maxAttempts: 3,
+              },
+            ],
+            [],
+          ];
+        }
+        return [{ affectedRows: 1 }, []];
+      }),
+    };
+    const mysqlStorage = new SQLJobStorage(mockMysql, { dialect: 'mysql' });
+    const mysqlJob = await mysqlStorage.acquireNext('q', 5000);
+    expect(mysqlJob?.id).toBe('m1');
+    expect(mysqlQueries[0].sql).toContain('`lockedAt`');
+    expect(mysqlQueries[0].sql).toContain('?');
+    expect(await mysqlStorage.purge()).toBe(2);
+
+    const sqliteRows: any[] = [
+      {
+        id: 's1',
+        queue: 'q',
+        name: 'n',
+        payload: '{"a":1}',
+        status: 'pending',
+        priority: 5,
+        runAt: 100,
+        attempts: 0,
+        maxAttempts: 3,
+      },
+    ];
+    const mockSqlite = {
+      prepare: vi.fn((sql: string) => ({
+        reader: /^\s*SELECT\b|\bRETURNING\b/i.test(sql),
+        all: (..._params: any[]) => sqliteRows,
+        run: (..._params: any[]) => ({ changes: 1 }),
+      })),
+    };
+    const sqliteStorage = new SQLJobStorage(mockSqlite);
+    const sqliteJob = await sqliteStorage.acquireNext('q', 5000);
+    expect(sqliteJob?.id).toBe('s1');
+    expect(sqliteJob?.payload).toEqual({ a: 1 });
+  });
+
+  it('supports node-redis v4 two-arg eval() and reclaims expired running jobs', async () => {
+    const kv = new Map<string, string>();
+    const zsets = new Map<string, Map<string, number>>();
+    const evalCalls: any[] = [];
+    const nodeRedisV4 = {
+      sendCommand: vi.fn(),
+      get: async (k: string) => kv.get(k) ?? null,
+      set: async (k: string, v: string) => {
+        kv.set(k, v);
+        return 'OK';
+      },
+      del: async (k: string) => kv.delete(k),
+      sAdd: async () => 1,
+      sRem: async () => 1,
+      sMembers: async () => [],
+      zAdd: async (
+        k: string,
+        specOrScore: { score: number; value: string } | number,
+        member?: string,
+      ) => {
+        if (typeof specOrScore !== 'object' || specOrScore === null) {
+          throw new Error('node-redis v4 requires { score, value }');
+        }
+        if (!zsets.has(k)) zsets.set(k, new Map());
+        zsets.get(k)!.set(specOrScore.value, specOrScore.score);
+        void member;
+      },
+      zRem: async (k: string, member: string) => {
+        zsets.get(k)?.delete(member);
+      },
+      zRangeByScore: async (k: string, min: number, max: number) => {
+        const m = zsets.get(k);
+        if (!m) return [];
+        return Array.from(m.entries())
+          .filter(([, s]) => s >= min && s <= max)
+          .map(([id]) => id);
+      },
+      mGet: async (keys: string[]) => keys.map((k) => kv.get(k) ?? null),
+      eval: async (
+        script: string,
+        opts: { keys: string[]; arguments: string[] },
+      ) => {
+        evalCalls.push({ script, opts });
+        const job = JSON.parse(kv.get(opts.keys[0])!);
+        job.status = 'running';
+        job.lockExpiresAt = Number(opts.arguments[0]);
+        kv.set(opts.keys[0], JSON.stringify(job));
+        zsets.get(opts.keys[1])?.delete(job.id);
+        return JSON.stringify(job);
+      },
+    };
+
+    const storage = new RedisJobStorage(nodeRedisV4);
+    await storage.save({
+      id: 'expired-running-1',
+      queue: 'q',
+      name: 'n',
+      payload: {},
+      status: 'running',
+      priority: 1,
+      runAt: Date.now() - 1000,
+      lockExpiresAt: Date.now() - 100,
+      attempts: 0,
+      maxAttempts: 3,
+    });
+
+    const reclaimed = await storage.acquireNext('q', 5000);
+    expect(reclaimed?.id).toBe('expired-running-1');
+    expect(evalCalls).toHaveLength(1);
+    expect(typeof evalCalls[0].script).toBe('string');
+    expect(evalCalls[0].opts.keys).toHaveLength(3);
   });
 });

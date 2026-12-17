@@ -15,6 +15,8 @@ import {
   updateVariable,
 } from './store/slices/environmentsSlice';
 import {
+  STUDIO_TAB_STORAGE_KEY,
+  VALID_STUDIO_TABS,
   setActiveTab,
   setCommandPaletteOpen,
   setSidebarCollapsed,
@@ -28,7 +30,13 @@ import {
   setReloadError,
   setWsConnected,
 } from './store/slices/websocketSlice';
-import { apiFetch, getToken, removeToken, setToken } from './utils/api';
+import {
+  apiFetch,
+  authorizedDownload,
+  getToken,
+  removeToken,
+  setToken,
+} from './utils/api';
 import { STUDIO_VERSION } from './version';
 
 // Lucide Icons for authentic engineering tool aesthetics
@@ -146,17 +154,23 @@ export function App() {
 
   const [token, setTokenState] = useState<string>(() => {
     if (typeof window === 'undefined') return '';
-    const params = new URLSearchParams(window.location.search);
-    const urlToken = params.get('token');
+    const hashParams = new URLSearchParams(
+      window.location.hash.replace(/^#/, ''),
+    );
+    const hashToken = hashParams.get('token');
+    const searchParams = new URLSearchParams(window.location.search);
+    const queryToken = searchParams.get('token');
+    const urlToken = hashToken || queryToken;
     if (urlToken) {
       setToken(urlToken);
-      const nextParams = new URLSearchParams(window.location.search);
-      nextParams.delete('token');
-      const searchStr = nextParams.toString();
+      searchParams.delete('token');
+      hashParams.delete('token');
+      const searchStr = searchParams.toString();
+      const hashStr = hashParams.toString();
       const newUrl =
         window.location.pathname +
         (searchStr ? `?${searchStr}` : '') +
-        window.location.hash;
+        (hashStr ? `#${hashStr}` : '');
       window.history.replaceState({}, document.title, newUrl);
       return urlToken;
     }
@@ -213,23 +227,51 @@ export function App() {
     };
   }, [sidebarTooltip]);
 
-  // Sync token and initial state
+  // Sync token, active tab in URL, and initial state
   useEffect(() => {
     if (typeof window === 'undefined') return;
 
     const params = new URLSearchParams(window.location.search);
     const urlToken = params.get('token');
+    const urlTab =
+      params.get('tab') || window.location.hash.replace(/^#\/?/, '');
+
     if (urlToken) {
       setToken(urlToken);
       setTokenState(urlToken);
       const nextParams = new URLSearchParams(window.location.search);
       nextParams.delete('token');
+      if (!nextParams.has('tab') && activeTab && activeTab !== 'tester') {
+        nextParams.set('tab', activeTab);
+      }
       const searchStr = nextParams.toString();
       const newUrl =
         window.location.pathname +
         (searchStr ? `?${searchStr}` : '') +
         window.location.hash;
-      window.history.replaceState({}, document.title, newUrl);
+      if (typeof window.history?.replaceState === 'function') {
+        window.history.replaceState({ tab: activeTab }, document.title, newUrl);
+      }
+    } else {
+      if (urlTab && VALID_STUDIO_TABS.has(urlTab)) {
+        if (urlTab !== activeTab) {
+          dispatch(setActiveTab(urlTab));
+        }
+      } else if (activeTab && activeTab !== 'tester') {
+        params.set('tab', activeTab);
+        const searchStr = params.toString();
+        const newUrl =
+          window.location.pathname +
+          (searchStr ? `?${searchStr}` : '') +
+          window.location.hash;
+        if (typeof window.history?.replaceState === 'function') {
+          window.history.replaceState(
+            { tab: activeTab },
+            document.title,
+            newUrl,
+          );
+        }
+      }
     }
 
     const savedTheme = localStorage.getItem('axiomify_studio_theme');
@@ -268,6 +310,66 @@ export function App() {
       );
     };
   }, []);
+
+  // Synchronize URL and persistence whenever activeTab updates
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    try {
+      localStorage.setItem(STUDIO_TAB_STORAGE_KEY, activeTab);
+    } catch {
+      // ignore
+    }
+
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('tab') !== activeTab) {
+      params.set('tab', activeTab);
+      const searchStr = params.toString();
+      const newUrl =
+        window.location.pathname +
+        (searchStr ? `?${searchStr}` : '') +
+        window.location.hash;
+      if (typeof window.history?.pushState === 'function') {
+        window.history.pushState({ tab: activeTab }, document.title, newUrl);
+      } else if (typeof window.history?.replaceState === 'function') {
+        window.history.replaceState({ tab: activeTab }, document.title, newUrl);
+      }
+    }
+  }, [activeTab]);
+
+  // Support browser Back/Forward navigation and hash updates
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const handlePopState = (e: PopStateEvent) => {
+      const params = new URLSearchParams(window.location.search);
+      const targetTab =
+        (e.state && e.state.tab) ||
+        params.get('tab') ||
+        window.location.hash.replace(/^#\/?/, '');
+      if (
+        targetTab &&
+        VALID_STUDIO_TABS.has(targetTab) &&
+        targetTab !== activeTab
+      ) {
+        dispatch(setActiveTab(targetTab));
+      }
+    };
+
+    const handleHashChange = () => {
+      const hashTab = window.location.hash.replace(/^#\/?/, '');
+      if (hashTab && VALID_STUDIO_TABS.has(hashTab) && hashTab !== activeTab) {
+        dispatch(setActiveTab(hashTab));
+      }
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    window.addEventListener('hashchange', handleHashChange);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+      window.removeEventListener('hashchange', handleHashChange);
+    };
+  }, [activeTab, dispatch]);
 
   // Global Keyboard Shortcuts (⌘K for command palette / route finder)
   useEffect(() => {
@@ -412,8 +514,13 @@ export function App() {
 
   const triggerExportReport = (format: string) => {
     setExportMenuOpen(false);
-    const currentToken = getToken();
-    window.location.href = `/__studio/api/export/${format}?token=${encodeURIComponent(currentToken)}`;
+    const ext = format === 'markdown' ? 'md' : format;
+    authorizedDownload(
+      `/__studio/api/export/${encodeURIComponent(format)}`,
+      `axiomify-report.${ext}`,
+    ).catch((err) => {
+      console.error('Failed to export report:', err);
+    });
   };
 
   const handleQuickTest = (m: string, p: string) => {
@@ -562,6 +669,9 @@ export function App() {
             discovery={discovery}
             prefilledPath={prefilledWsPath}
             onClearPrefill={() => setPrefilledWsPath('')}
+            environments={environments}
+            selectedEnvironmentId={selectedEnvironmentId}
+            isDark={isDark}
           />
         );
       case 'playground':
@@ -795,17 +905,6 @@ export function App() {
             <ChevronRight size={14} className="header-separator" />
             <span className="header-title">{breadcrumb.name}</span>
           </div>
-
-          {/* Command Palette Trigger */}
-          <button
-            className="command-palette-trigger"
-            onClick={() => dispatch(setCommandPaletteOpen(true))}
-            title="Search routes, commands, and schemas (⌘K)"
-          >
-            <Search size={13} />
-            <span>Search routes, commands...</span>
-            <kbd style={{ marginLeft: 'auto' }}>⌘K</kbd>
-          </button>
         </div>
 
         <div className="header-right">

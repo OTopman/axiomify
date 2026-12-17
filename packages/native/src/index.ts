@@ -6,12 +6,14 @@ import type {
 } from '@axiomify/core';
 import {
   ADAPTER_LOCK_TOKEN,
-  makeSerialize,
-  compiledStates,
   AxiomifyError,
+  compiledStates,
+  makeSerialize,
+  resolveClientIp,
 } from '@axiomify/core';
 import cluster, { Worker } from 'node:cluster';
 import { cpus } from 'node:os';
+import { Readable } from 'node:stream';
 import { availableParallelism } from 'os';
 import type {
   TemplatedApp,
@@ -21,7 +23,12 @@ import type {
 } from 'uWebSockets.js';
 import uWS from 'uWebSockets.js';
 
-import { getSimdParse, parseBodyBuffer, readBody } from './body';
+import {
+  getSimdParse,
+  parseBodyBuffer,
+  pipeUwsBodyToStream,
+  readBody,
+} from './body';
 import { buildErrorCache, ErrorCache, statusLine } from './error-cache';
 import { collectHeaders } from './headers';
 import { fastParseQuery, safeDecodeURIComponent } from './query';
@@ -74,6 +81,15 @@ export interface NativeWsOptions {
   compression?: number;
   maxPayloadLength?: number;
   idleTimeout?: number;
+  /** Optional allowlist of Origin headers for WS upgrades. */
+  allowedOrigins?: string[];
+  /** Optional upgrade authorization callback; return false to reject with 403. */
+  verifyClient?: (info: {
+    url: string;
+    origin?: string;
+    headers: Record<string, string | string[]>;
+    ip: string;
+  }) => boolean | Promise<boolean>;
   open?: (ws: unknown) => void;
   message?: (ws: unknown, message: ArrayBuffer, isBinary: boolean) => void;
   close?: (ws: unknown, code: number, message: ArrayBuffer) => void;
@@ -113,6 +129,11 @@ export interface NativeAdapterOptions {
    */
   trustProxy?: boolean;
   proxyIpValidator?: (ip: string) => boolean;
+  /**
+   * Throw at startup when `trustProxy: true` without `proxyIpValidator`.
+   * Defaults to `app.strictSchema` for backward compatibility.
+   */
+  strictTrustProxy?: boolean;
   /**
    * WebSocket endpoint configuration. Omit to disable WebSocket support.
    * Set to `false` to explicitly disable.
@@ -200,6 +221,8 @@ export class NativeAdapter {
     this._app = app;
     this._app.lockRoutes(ADAPTER_LOCK_TOKEN, '@axiomify/native');
     this._port = options.port ?? 3000;
+    (this._app as any)._adapter = this;
+    (this._app as any)._adapterPort = this._port;
     this._maxBodySize = options.maxBodySize ?? 1_048_576;
     this._trustProxy = options.trustProxy ?? false;
     this._proxyIpValidator = options.proxyIpValidator;
@@ -211,12 +234,16 @@ export class NativeAdapter {
       warn: (msg, meta) => console.warn(msg, meta ?? ''),
       error: (msg, meta) => console.error(msg, meta ?? ''),
     };
+    const strictTrust =
+      options.strictTrustProxy !== undefined
+        ? options.strictTrustProxy
+        : this._app.strictSchema;
     if (this._trustProxy && !this._proxyIpValidator) {
       const msg =
         'AxiomifyWarning: trustProxy is enabled but no proxyIpValidator is configured. ' +
         'X-Forwarded-For can be spoofed to bypass rate limiting. ' +
         'Configure a CIDR allowlist for trusted proxy IPs.';
-      if (this._app.strictSchema) {
+      if (strictTrust) {
         throw new AxiomifyError(msg);
       } else {
         this._logger.warn(msg);
@@ -348,6 +375,10 @@ export class NativeAdapter {
             res.status(204).send(null);
           },
         } as any;
+        compiledStates.set(optionsRoute, {
+          pipeline: [optionsRoute.handler],
+          hasResponseSchema: false,
+        });
 
         this._server.options(path, this._makeHandler(optionsRoute, paramKeys));
         methods.add('OPTIONS');
@@ -378,15 +409,20 @@ export class NativeAdapter {
     });
   }
 
-  private _extractIp(res: UWSResponse): string {
+  private _extractIp(
+    res: UWSResponse,
+    headers?: Record<string, string | string[]>,
+  ): string {
     const remoteIp = _ipDecoder.decode(res.getRemoteAddressAsText());
-    if (this._trustProxy) {
-      if (this._proxyIpValidator) {
-        if (this._proxyIpValidator(remoteIp)) {
-          return (
-            _ipDecoder.decode(res.getProxiedRemoteAddressAsText()) || remoteIp
-          );
+    if (this._trustProxy && this._proxyIpValidator) {
+      if (this._proxyIpValidator(remoteIp)) {
+        const xff = headers?.['x-forwarded-for'];
+        if (xff) {
+          return resolveClientIp(remoteIp, xff, this._proxyIpValidator);
         }
+        return (
+          _ipDecoder.decode(res.getProxiedRemoteAddressAsText()) || remoteIp
+        );
       }
     }
     return remoteIp;
@@ -437,7 +473,10 @@ export class NativeAdapter {
       const queryStr = req.getQuery();
       const ctRaw = headers['content-type'];
       const contentType = (Array.isArray(ctRaw) ? ctRaw[0] : ctRaw) ?? '';
-      const ip = adapter._extractIp(res);
+      const ip = adapter._extractIp(res, headers);
+      const isMultipart = contentType
+        .toLowerCase()
+        .includes('multipart/form-data');
 
       // Construct request and response objects.
       const axiomifyReq = new NativeRequest(
@@ -449,21 +488,15 @@ export class NativeAdapter {
         undefined,
       );
       axiomifyReq.params = params;
+      if (!needsBody) {
+        axiomifyReq.stream.push(null);
+      }
       let timeoutTimer: NodeJS.Timeout | null = null;
       if (adapter._requestTimeout > 0) {
         timeoutTimer = setTimeout(() => {
           if (!aborted && !axiomifyRes.headersSent) {
             aborted = true;
             axiomifyReq.onAbort();
-            // Route through NativeResponse.sendRaw() — not a direct raw
-            // uWS write — so any Set-Cookie lines already queued via
-            // res.cookie() are flushed via _writeCookies() instead of
-            // silently dropped. statusLine()/JSON.stringify() results are
-            // shared via the same module-level cache as `cached504`, so
-            // this costs no extra allocation over the direct write.
-            // `aborted` must flip AFTER this call: sendRaw()'s own guard
-            // (`this.headersSent || this.aborted`) would otherwise no-op
-            // the write before it starts.
             axiomifyRes
               .status(504)
               .sendRaw(errorCache.cached504.body, 'application/json');
@@ -487,11 +520,14 @@ export class NativeAdapter {
         },
       );
 
-      // Register abort handler BEFORE any async work.
+      let streamAbort: (() => void) | null = null;
+      // Single unified abort callback — never overwritten by body readers so
+      // mid-handler disconnects always abort signals and streams.
       res.onAborted(() => {
         aborted = true;
         axiomifyReq.onAbort();
         axiomifyRes.aborted = true;
+        streamAbort?.();
         if (timeoutTimer) {
           clearTimeout(timeoutTimer);
           timeoutTimer = null;
@@ -503,33 +539,61 @@ export class NativeAdapter {
       (async () => {
         // Body reading for methods that carry a request body.
         if (needsBody) {
-          const result = await readBody(res, maxBodySize, () => {
-            aborted = true;
-            axiomifyReq.onAbort();
-          });
+          if (isMultipart) {
+            let tooLarge = false;
+            const streamCtrl = pipeUwsBodyToStream(
+              res,
+              axiomifyReq.stream,
+              maxBodySize,
+              () => {
+                tooLarge = true;
+                if (!aborted && !axiomifyRes.headersSent) {
+                  aborted = true;
+                  axiomifyRes.aborted = true;
+                  res.cork(() => {
+                    res.writeStatus(cached413.statusLine);
+                    res.writeHeader('Content-Type', 'application/json');
+                    res.end(cached413.body);
+                  });
+                }
+              },
+            );
+            streamAbort = streamCtrl.abort;
+            if (tooLarge || aborted) return;
+          } else {
+            const result = await readBody(
+              res,
+              maxBodySize,
+              () => {
+                aborted = true;
+                axiomifyReq.onAbort();
+              },
+              false,
+            );
 
-          if (result === null) {
-            // Client disconnected mid-body; nothing to do.
-            return;
-          }
-
-          if (result.tooLarge) {
-            if (!aborted) {
-              res.cork(() => {
-                res.writeStatus(cached413.statusLine);
-                res.writeHeader('Content-Type', 'application/json');
-                res.end(cached413.body);
-              });
+            if (result === null) {
+              // Client disconnected mid-body; nothing to do.
+              return;
             }
-            return;
-          }
 
-          // Set parsed body on the request. Done after body read because
-          // NativeRequest.body must be set before the handler sees it.
-          (axiomifyReq as unknown as { body: unknown }).body = parseBodyBuffer(
-            result.raw,
-            contentType,
-          );
+            if (result.tooLarge) {
+              if (!aborted) {
+                res.cork(() => {
+                  res.writeStatus(cached413.statusLine);
+                  res.writeHeader('Content-Type', 'application/json');
+                  res.end(cached413.body);
+                });
+              }
+              return;
+            }
+
+            (axiomifyReq as unknown as { body: unknown }).body =
+              parseBodyBuffer(result.raw, contentType);
+            axiomifyReq.stream =
+              result.raw.byteLength > 0
+                ? Readable.from([result.raw])
+                : Readable.from([]);
+          }
         }
 
         if (aborted) return;
@@ -615,7 +679,7 @@ export class NativeAdapter {
       maxPayloadLength: opts.maxPayloadLength ?? 256 * 1024,
       idleTimeout: opts.idleTimeout ?? 120,
 
-      upgrade: (res: UWSResponse, req: UWSRequest, context: unknown) => {
+      upgrade: async (res: UWSResponse, req: UWSRequest, context: unknown) => {
         const url = req.getUrl();
         const secWebSocketKey = req.getHeader('sec-websocket-key');
         const secWebSocketProtocol = req.getHeader('sec-websocket-protocol');
@@ -624,9 +688,45 @@ export class NativeAdapter {
         );
 
         const headers = collectHeaders(req);
+        const originRaw = headers['origin'];
+        const origin = Array.isArray(originRaw) ? originRaw[0] : originRaw;
+        const ip = this._extractIp(res, headers);
 
-        res.onAborted(() => {});
+        let aborted = false;
+        res.onAborted(() => {
+          aborted = true;
+        });
 
+        if (opts.allowedOrigins && opts.allowedOrigins.length > 0) {
+          if (!origin || !opts.allowedOrigins.includes(origin)) {
+            if (!aborted) {
+              res.cork(() => {
+                res
+                  .writeStatus('403 Forbidden')
+                  .end('Forbidden: origin rejected');
+              });
+            }
+            return;
+          }
+        }
+
+        if (opts.verifyClient) {
+          let allowed = false;
+          try {
+            allowed = await opts.verifyClient({ url, origin, headers, ip });
+          } catch {
+            allowed = false;
+          }
+          if (aborted) return;
+          if (!allowed) {
+            res.cork(() => {
+              res.writeStatus('403 Forbidden').end('Forbidden');
+            });
+            return;
+          }
+        }
+
+        if (aborted) return;
         res.cork(() => {
           res.upgrade(
             { url, headers },
@@ -897,6 +997,13 @@ export class NativeAdapter {
    * Start the server on a single Node.js event loop.
    * Use `listenClustered()` to saturate multiple CPU cores.
    */
+  /**
+   * The configured or bound listening port.
+   */
+  public get port(): number {
+    return (this as any)._actualPort ?? this._port;
+  }
+
   public listen(
     callback?: (port: number) => void,
     onError?: (err: Error) => void,
@@ -907,7 +1014,10 @@ export class NativeAdapter {
       if (token) {
         this._listenSocket = token;
         this._installCrashGuard();
-        callback?.((uWS as any).us_socket_local_port(token));
+        const boundPort = (uWS as any).us_socket_local_port(token) || port;
+        (this as any)._actualPort = boundPort;
+        (this._app as any)._adapterPort = boundPort;
+        callback?.(boundPort);
       } else {
         const err = new Error(
           `[Axiomify/native] Port ${this._port} is occupied.`,
@@ -1284,16 +1394,6 @@ export class NativeAdapter {
           'Import ADAPTER_LOCK_TOKEN from @axiomify/core and pass it as the first argument.',
       );
     }
-    const stack = new Error().stack ?? '';
-    const authorized =
-      stack.includes('packages/socket.io') ||
-      stack.includes('@axiomify/socket.io') ||
-      stack.includes('socket.io-bridge');
-    if (!authorized) {
-      throw new Error(
-        '[Axiomify/native] getRawServer() is privileged and can only be called by authorized adapters or bridges.',
-      );
-    }
     return this._server;
   }
 
@@ -1318,16 +1418,6 @@ export class NativeAdapter {
       throw new Error(
         '[Axiomify/native] registerShutdownCallback() is reserved for adapter-bridge plugins. ' +
           'Import ADAPTER_LOCK_TOKEN from @axiomify/core.',
-      );
-    }
-    const stack = new Error().stack ?? '';
-    const authorized =
-      stack.includes('packages/socket.io') ||
-      stack.includes('@axiomify/socket.io') ||
-      stack.includes('socket.io-bridge');
-    if (!authorized) {
-      throw new Error(
-        '[Axiomify/native] registerShutdownCallback() is privileged and can only be called by authorized adapters or bridges.',
       );
     }
     this._bridgeShutdownCallbacks.push(cb);

@@ -1210,4 +1210,20 @@ describe('resolveConfidentCallerModuleName', () => {
       globalThis.Error = OriginalError;
     }
   });
+
+  it('rejects shortened GCM authentication tags and non-12-byte IVs (NIST SP 800-38D)', async () => {
+    const { encrypt, decrypt } = await import('../src/crypto');
+    const key = Buffer.alloc(32, 7);
+    const envelope = encrypt('top-secret', key);
+
+    expect(() =>
+      decrypt({ ...envelope, tag: envelope.tag.slice(0, 8) }, key),
+    ).toThrow(/GCM authentication tag must be 16 bytes/);
+    expect(() => decrypt({ ...envelope, tag: '' }, key)).toThrow(
+      /Malformed encrypted envelope/,
+    );
+    expect(() =>
+      decrypt({ ...envelope, iv: envelope.iv.slice(0, 16) }, key),
+    ).toThrow(/IV must be 12 bytes/);
+  });
 });

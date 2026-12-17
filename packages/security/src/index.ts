@@ -156,3 +156,6 @@ export function useSecurity(
     }
   });
 }
+
+export { sanitizeInput } from './utils/sanitizer';
+export type { SanitizerOptions } from './utils/sanitizer';

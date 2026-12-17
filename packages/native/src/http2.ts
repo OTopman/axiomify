@@ -15,6 +15,8 @@ import {
   makeSerialize,
   parseCookieHeader,
   RequestStateImpl,
+  resolveClientIp,
+  sanitizeRequestId,
   serializeCookie,
 } from '@axiomify/core';
 import { readFileSync } from 'node:fs';
@@ -141,6 +143,8 @@ export interface Http2AdapterOptions {
   trustProxy?: boolean;
   /** Validates the socket peer address before X-Forwarded-For is trusted. */
   proxyIpValidator?: (ip: string) => boolean;
+  /** Throw at startup when trustProxy: true without proxyIpValidator (defaults to app.strictSchema). */
+  strictTrustProxy?: boolean;
   /**
    * Global request timeout in milliseconds. If headers are not sent within
    * this duration the request is answered with 504. 0 disables.
@@ -217,11 +221,12 @@ export class Http2Request implements AxiomifyRequest {
 
   get id(): string {
     if (!this._id) {
-      const raw = this.headers['x-request-id'];
-      const upstream = Array.isArray(raw) ? raw[0] : raw;
-      this._id = upstream ?? `${_h2PidHex}-${(++_h2ReqCounter).toString(36)}`;
+      this._id = sanitizeRequestId(
+        this.headers['x-request-id'],
+        () => `${_h2PidHex}-${(++_h2ReqCounter).toString(36)}`,
+      );
     }
-    return this._id;
+    return this._id as string;
   }
 
   /** Lazy query parsing. Multi-value keys preserved as `string[]`. */
@@ -641,12 +646,16 @@ export class Http2Adapter {
 
     // Same startup guard as NativeAdapter: a bare trustProxy is a spoofable
     // X-Forwarded-For sink. Warn (or throw under strictSchema).
+    const strictTrust =
+      options.strictTrustProxy !== undefined
+        ? options.strictTrustProxy
+        : this._app.strictSchema;
     if (this._trustProxy && !this._proxyIpValidator) {
       const msg =
         'AxiomifyWarning: trustProxy is enabled but no proxyIpValidator is configured. ' +
         'X-Forwarded-For can be spoofed to bypass rate limiting. ' +
         'Configure a CIDR allowlist for trusted proxy IPs.';
-      if (this._app.strictSchema) {
+      if (strictTrust) {
         throw new AxiomifyError(msg);
       } else {
         this._logger.warn(msg);
@@ -746,14 +755,11 @@ export class Http2Adapter {
     headers: Record<string, string | string[]>,
   ): string {
     if (this._trustProxy && this._proxyIpValidator) {
-      if (this._proxyIpValidator(socketAddress)) {
-        const xff = headers['x-forwarded-for'];
-        const first = Array.isArray(xff) ? xff[0] : xff;
-        if (first) {
-          const client = first.split(',')[0].trim();
-          if (client) return client;
-        }
-      }
+      return resolveClientIp(
+        socketAddress,
+        headers['x-forwarded-for'],
+        this._proxyIpValidator,
+      );
     }
     return socketAddress;
   }

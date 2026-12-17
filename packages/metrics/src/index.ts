@@ -32,28 +32,104 @@ function ipv4ToInt(ip: string): number | null {
   return ((nums[0] << 24) >>> 0) + (nums[1] << 16) + (nums[2] << 8) + nums[3];
 }
 
+function normalizeIp(ip: string): string {
+  return ip.startsWith('::ffff:') ? ip.slice(7) : ip;
+}
+
+function ipv6ToBigInt(ip: string): bigint | null {
+  if (!ip.includes(':')) return null;
+  const zoneIdx = ip.indexOf('%');
+  const clean = zoneIdx === -1 ? ip : ip.slice(0, zoneIdx);
+  const parts = clean.split('::');
+  if (parts.length > 2) return null;
+
+  const left = parts[0] ? parts[0].split(':') : [];
+  const right = parts.length === 2 && parts[1] ? parts[1].split(':') : [];
+
+  // Handle embedded trailing IPv4 (e.g. ::ffff:192.0.2.128)
+  const expandHextets = (list: string[]): number[] | null => {
+    const out: number[] = [];
+    for (let i = 0; i < list.length; i++) {
+      const seg = list[i];
+      if (seg.includes('.') && i === list.length - 1) {
+        const v4 = ipv4ToInt(seg);
+        if (v4 === null) return null;
+        out.push((v4 >>> 16) & 0xffff, v4 & 0xffff);
+      } else {
+        if (!/^[0-9a-fA-F]{1,4}$/.test(seg)) return null;
+        out.push(parseInt(seg, 16));
+      }
+    }
+    return out;
+  };
+
+  const leftNums = expandHextets(left);
+  const rightNums = expandHextets(right);
+  if (!leftNums || !rightNums) return null;
+
+  let hextets: number[];
+  if (parts.length === 2) {
+    const missing = 8 - (leftNums.length + rightNums.length);
+    if (missing < 1) return null;
+    hextets = [...leftNums, ...new Array(missing).fill(0), ...rightNums];
+  } else {
+    if (leftNums.length !== 8) return null;
+    hextets = leftNums;
+  }
+
+  let val = 0n;
+  for (const h of hextets) {
+    val = (val << 16n) | BigInt(h);
+  }
+  return val;
+}
+
 type IpMatcher = (ip: string) => boolean;
 
 function buildAllowlistMatchers(allowlist: string[]): IpMatcher[] {
   return allowlist.flatMap((entry) => {
     if (!entry.includes('/')) {
-      return [(ip: string) => ip === entry];
+      const normalizedEntry = normalizeIp(entry);
+      const entryV6 = ipv6ToBigInt(entry);
+      return [
+        (ip: string) => {
+          if (ip === entry || normalizeIp(ip) === normalizedEntry) return true;
+          if (entryV6 !== null) {
+            const ipV6 = ipv6ToBigInt(ip);
+            return ipV6 !== null && ipV6 === entryV6;
+          }
+          return false;
+        },
+      ];
     }
 
     const [cidrIp, bitsRaw] = entry.split('/');
     const bits = Number(bitsRaw);
-    const cidrInt = ipv4ToInt(cidrIp);
-    if (cidrInt === null || !Number.isInteger(bits) || bits < 0 || bits > 32) {
-      return [];
+    const cidrV4 = ipv4ToInt(cidrIp);
+    if (cidrV4 !== null && Number.isInteger(bits) && bits >= 0 && bits <= 32) {
+      const mask = bits === 0 ? 0 : ~((1 << (32 - bits)) - 1) >>> 0;
+      return [
+        (ip: string) => {
+          const ipInt = ipv4ToInt(normalizeIp(ip));
+          return ipInt !== null && (ipInt & mask) === (cidrV4 & mask);
+        },
+      ];
     }
 
-    const mask = bits === 0 ? 0 : ~((1 << (32 - bits)) - 1) >>> 0;
-    return [
-      (ip: string) => {
-        const ipInt = ipv4ToInt(ip);
-        return ipInt !== null && (ipInt & mask) === (cidrInt & mask);
-      },
-    ];
+    const cidrV6 = ipv6ToBigInt(cidrIp);
+    if (cidrV6 !== null && Number.isInteger(bits) && bits >= 0 && bits <= 128) {
+      const shift = BigInt(128 - bits);
+      const fullMask = (1n << 128n) - 1n;
+      const mask = bits === 0 ? 0n : (fullMask << shift) & fullMask;
+      return [
+        (ip: string) => {
+          const ipV6 = ipv6ToBigInt(ip);
+          return ipV6 !== null && (ipV6 & mask) === (cidrV6 & mask);
+        },
+      ];
+    }
+
+    return [];
   });
 }
 

@@ -36,10 +36,13 @@ jobs:
         run: npm ci
 
       - name: Security Audit
-        run: npm audit --audit-level=high || true
+        run: npm audit --audit-level=high
 
       - name: Lint, format, docs, and package policy
         run: npm run check
+
+      - name: Typecheck
+        run: npm run typecheck
 
       - name: Typecheck & Build
         run: npm run build

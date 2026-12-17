@@ -2,15 +2,23 @@
  * Kotlin Client Emitter.
  * Emits suspending Retrofit interface and ApiClient wrapper.
  */
-import type { IRSchema, IREndpoint, IRTypeRef } from '../../../ir/types';
+import type { IREndpoint, IRSchema, IRTypeRef } from '../../../ir/types';
 import { Emitter } from '../../emitter';
+import {
+  assertSafeIdentifier,
+  escapeKotlinString,
+  toSafeCamelIdent,
+} from '../../sanitize';
 
 export class KotlinClientEmitter {
   constructor(
     private schema: IRSchema,
     private pkgName: string,
     private className: string = 'ApiClient',
-  ) {}
+  ) {
+    assertSafeIdentifier(pkgName, 'pkgName', 'package');
+    assertSafeIdentifier(className, 'className', 'general');
+  }
 
   emitAll(): string {
     const emitter = new Emitter('    ');
@@ -81,9 +89,9 @@ export class KotlinClientEmitter {
   }
 
   private emitRetrofitMethod(emitter: Emitter, ep: IREndpoint): void {
-    const method = ep.method?.toUpperCase() || 'GET';
-    const pathTemplate = ep.path || '/';
-    // Path parameter replacements for Retrofit: {id} -> {id}
+    const method =
+      (ep.method?.toUpperCase() || 'GET').replace(/[^A-Z]/g, '') || 'GET';
+    const pathTemplate = escapeKotlinString(ep.path || '/');
     const pathExpr = pathTemplate.replace(/\{([^}]+)\}/g, '{$1}');
 
     emitter.line(`@${method}("${pathExpr}")`);
@@ -92,13 +100,13 @@ export class KotlinClientEmitter {
     const args = [];
     for (const p of ep.pathParams) {
       args.push(
-        `@Path("${p.name}") ${this.toCamelCase(p.name)}: ${this.renderTypeRef(p.type)}`,
+        `@Path(value = "${escapeKotlinString(p.name)}", encoded = false) ${this.toCamelCase(p.name)}: ${this.renderTypeRef(p.type)}`,
       );
     }
     for (const p of ep.queryParams) {
       const defaultValue = p.required ? '' : '? = null';
       args.push(
-        `@Query("${p.name}") ${this.toCamelCase(p.name)}: ${this.renderTypeRef(p.type)}${defaultValue}`,
+        `@Query("${escapeKotlinString(p.name)}") ${this.toCamelCase(p.name)}: ${this.renderTypeRef(p.type)}${defaultValue}`,
       );
     }
     if (ep.requestBody) {
@@ -133,8 +141,6 @@ export class KotlinClientEmitter {
   }
 
   private toCamelCase(str: string): string {
-    return str
-      .replace(/_([a-z])/g, (_, c) => c.toUpperCase())
-      .replace(/^[A-Z]/, (c) => c.toLowerCase());
+    return toSafeCamelIdent(str);
   }
 }

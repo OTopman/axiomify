@@ -8,25 +8,28 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type {
-  DiscoveredConfig,
-  StudioDiscoveryResult,
-  DiscoveredService,
-  OpenApiDriftResult,
-  DiscoveredEvent,
-  ArchComponentNode,
-} from './types';
-import { discoverRoutes } from './route-discovery';
-import { discoverSchemas } from './schema-discovery';
+import { getAppBaseUrl } from '../api/ws-tester';
+import { discoverHealth } from './health-discovery';
 import { discoverHooks } from './hook-discovery';
 import { discoverOpenApi } from './openapi-discovery';
-import { discoverHealth } from './health-discovery';
+import { discoverRoutes } from './route-discovery';
+import { discoverSchemas } from './schema-discovery';
+import type {
+  ArchComponentNode,
+  DiscoveredConfig,
+  DiscoveredEvent,
+  DiscoveredService,
+  OpenApiDriftResult,
+  StudioDiscoveryResult,
+} from './types';
 
-export type { StudioDiscoveryResult } from './types';
-export type { DiscoveredRoute } from './types';
-export type { DiscoveredSchema } from './types';
-export type { DiscoveredHook } from './types';
-export type { DiscoveredConfig } from './types';
+export type {
+  DiscoveredConfig,
+  DiscoveredHook,
+  DiscoveredRoute,
+  DiscoveredSchema,
+  StudioDiscoveryResult,
+} from './types';
 
 /**
  * Extracts framework configuration from the app instance.
@@ -57,6 +60,13 @@ function discoverConfig(app: any): DiscoveredConfig {
     // Access to _services not possible — report 0.
   }
 
+  const baseUrl = getAppBaseUrl();
+  let appPort = 3000;
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.port) appPort = parseInt(parsed.port, 10);
+  } catch {}
+
   return {
     timeout: typeof app.timeout === 'number' ? app.timeout : 0,
     routeConflict: app.routeConflict ?? 'throw',
@@ -66,6 +76,8 @@ function discoverConfig(app: any): DiscoveredConfig {
     socketIoRouteCount: socketIoRoutes.length,
     hookCount,
     serviceCount,
+    appBaseUrl: baseUrl,
+    appPort,
   };
 }
 
@@ -423,6 +435,13 @@ export async function performDiscovery(
   const events = discoverEvents(app);
   const archMap = discoverArchMap(app, routes);
 
+  const baseUrl = getAppBaseUrl();
+  let appPort = 3000;
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.port) appPort = parseInt(parsed.port, 10);
+  } catch {}
+
   return {
     routes,
     schemas,
@@ -435,6 +454,8 @@ export async function performDiscovery(
     drift,
     events,
     archMap,
+    appBaseUrl: baseUrl,
+    appPort,
     discoveredAt: new Date().toISOString(),
   };
 }

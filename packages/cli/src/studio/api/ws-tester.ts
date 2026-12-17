@@ -5,7 +5,7 @@
  *
  * GET /__studio/api/ws/routes — returns discovered WS routes and their schemas.
  */
-import type { ServerResponse, IncomingMessage } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { StudioDiscoveryResult } from '../discovery/types';
 import { sendJson } from '../server/http-server';
 
@@ -53,5 +53,29 @@ export function handleGetWsRoutes(
   sendJson(res, {
     routes: routesWithSchemas,
     appBaseUrl,
+  });
+}
+
+export function handleSetAppBaseUrl(
+  req: IncomingMessage,
+  res: ServerResponse,
+): void {
+  let body = '';
+  req.on('data', (chunk) => {
+    body += chunk;
+  });
+  req.on('end', () => {
+    try {
+      const data = JSON.parse(body || '{}');
+      if (typeof data.appBaseUrl === 'string' && data.appBaseUrl.trim()) {
+        const cleanUrl = data.appBaseUrl.trim().replace(/\/+$/, '');
+        setAppBaseUrl(cleanUrl);
+        sendJson(res, { success: true, appBaseUrl: cleanUrl });
+        return;
+      }
+      sendJson(res, { error: 'Invalid appBaseUrl' }, 400);
+    } catch {
+      sendJson(res, { error: 'Invalid JSON payload' }, 400);
+    }
   });
 }

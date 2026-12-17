@@ -11,7 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
-import { apiFetch, getToken } from '../utils/api';
+import { apiFetch, authorizedDownload } from '../utils/api';
 
 interface LogItem {
   id: string;
@@ -90,8 +90,11 @@ export const Logs: React.FC<LogsProps> = ({
   };
 
   const handleExportLogs = () => {
-    const token = getToken();
-    window.location.href = `/__studio/api/logs/export?token=${encodeURIComponent(token)}`;
+    authorizedDownload('/__studio/api/logs/export', 'axiomify-logs.json').catch(
+      (err) => {
+        console.error('Failed to export logs:', err);
+      },
+    );
   };
 
   const formatStack = (stack: string) => {

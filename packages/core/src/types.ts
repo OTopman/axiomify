@@ -55,6 +55,12 @@ export interface AxiomifyConfig {
   logger?: any;
   routeConflict?: 'throw' | 'warn';
   strictSchema?: boolean;
+  /**
+   * Allow `app.forceProvide()` after bootstrap outside test environments.
+   * Defaults to false (fail-closed in production; allowed automatically when
+   * `NODE_ENV === 'test'` or `VITEST` is set).
+   */
+  allowForceProvide?: boolean;
 }
 
 export type AxiomifyOptions = AxiomifyConfig;

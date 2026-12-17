@@ -1,9 +1,9 @@
-import { ClientConfig, ClientRequest, ClientResponse, SdkError } from './types';
+import { LruTtlCache } from './cache';
+import { CircuitBreaker } from './circuit-breaker';
 import { InterceptorManager } from './interceptors';
 import { withRetry } from './retry';
-import { CircuitBreaker } from './circuit-breaker';
-import { LruTtlCache } from './cache';
-import { safeJsonStringify, isBinaryData } from './serializer';
+import { isBinaryData, safeJsonStringify } from './serializer';
+import { ClientConfig, ClientRequest, ClientResponse, SdkError } from './types';
 
 export class BaseClient {
   protected config: ClientConfig;
@@ -15,9 +15,7 @@ export class BaseClient {
   constructor(config: ClientConfig) {
     this.config = config;
     this.interceptors = new InterceptorManager();
-    this.circuitBreaker = new CircuitBreaker(
-      config.circuitBreakerConfig as any,
-    );
+    this.circuitBreaker = new CircuitBreaker(config.circuitBreakerConfig);
     this.cache = new LruTtlCache(100, config.cacheTtlMs || 60000);
   }
 
@@ -69,7 +67,7 @@ export class BaseClient {
     // 3. Circuit Breaker Wrapper
     return this.circuitBreaker.run(async () => {
       // Build url
-      const url = new URL(req.path, this.config.baseUrl);
+      const url = buildSafeRequestUrl(this.config.baseUrl, req.path);
       if (req.query) {
         for (const [key, value] of Object.entries(req.query)) {
           if (value !== undefined && value !== null) {
@@ -177,7 +175,10 @@ export class BaseClient {
         }
       };
 
-      return withRetry(execRequest, this.config.retryConfig);
+      return withRetry(execRequest, this.config.retryConfig, {
+        method: req.method,
+        headers,
+      });
     });
   }
 
@@ -204,4 +205,31 @@ export class BaseClient {
     );
     return JSON.stringify([req.method, req.path, query, headerValues]);
   }
+}
+
+function buildSafeRequestUrl(baseUrl: string, reqPath: string): URL {
+  const base = new URL(baseUrl);
+  const trimmed = reqPath.trim();
+  if (trimmed.startsWith('//') || /^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed)) {
+    const candidate = new URL(trimmed, base);
+    if (candidate.origin !== base.origin) {
+      throw new SdkError(`Blocked cross-origin request path: ${reqPath}`, 0);
+    }
+    return candidate;
+  }
+
+  const basePath = base.pathname.replace(/\/+$/, '');
+  const relPath = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  const fullPath =
+    basePath &&
+      basePath !== '/' &&
+      relPath !== basePath &&
+      !relPath.startsWith(`${basePath}/`)
+      ? `${basePath}${relPath}`
+      : relPath;
+  const resolved = new URL(fullPath, base.origin);
+  if (resolved.origin !== base.origin) {
+    throw new SdkError(`Blocked cross-origin request path: ${reqPath}`, 0);
+  }
+  return resolved;
 }

@@ -6,8 +6,8 @@ import type {
 } from '@axiomify/core';
 import Busboy from 'busboy';
 import { createWriteStream } from 'fs';
-import { randomUUID } from 'node:crypto';
 import { mkdir, open, unlink } from 'fs/promises';
+import { randomUUID } from 'node:crypto';
 import path from 'path';
 import { pipeline } from 'stream/promises';
 
@@ -37,16 +37,66 @@ async function ensureDir(dir: string): Promise<void> {
   await mkdir(dir, { recursive: true });
 }
 
-function createGeneratedFilename(originalName: string): string {
+const SAFE_MIME_TO_EXT: Record<string, string> = {
+  'image/jpeg': '.jpg',
+  'image/png': '.png',
+  'image/gif': '.gif',
+  'image/webp': '.webp',
+  'application/pdf': '.pdf',
+  'application/zip': '.zip',
+  'application/gzip': '.gz',
+  'video/mp4': '.mp4',
+  'text/plain': '.txt',
+  'text/csv': '.csv',
+  'application/json': '.json',
+};
+
+const DANGEROUS_EXTENSIONS = new Set([
+  '.html',
+  '.htm',
+  '.xhtml',
+  '.svg',
+  '.svgz',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.ts',
+  '.jsx',
+  '.tsx',
+  '.php',
+  '.phtml',
+  '.asp',
+  '.aspx',
+  '.jsp',
+  '.sh',
+  '.bash',
+  '.bat',
+  '.cmd',
+  '.exe',
+  '.dll',
+  '.msi',
+]);
+
+const FORBIDDEN_FIELD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function createGeneratedFilename(
+  originalName: string,
+  mimeType: string,
+): string {
   const safeOriginal = sanitizeFilename(originalName);
-  const ext = path.extname(safeOriginal).toLowerCase();
+  const mimeExt = SAFE_MIME_TO_EXT[mimeType.toLowerCase()];
+  if (mimeExt) {
+    return `${randomUUID()}${mimeExt}`;
+  }
+  const origExt = path.extname(safeOriginal).toLowerCase();
+  const ext = DANGEROUS_EXTENSIONS.has(origExt) ? '.bin' : origExt || '.bin';
   return `${randomUUID()}${ext}`;
 }
 
 async function readFileHead(filePath: string): Promise<Buffer> {
   const handle = await open(filePath, 'r');
   try {
-    const buffer = Buffer.alloc(4100);
+    const buffer = Buffer.alloc(65536);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
     return buffer.subarray(0, bytesRead);
   } finally {
@@ -111,8 +161,8 @@ function detectMime(buffer: Buffer): string | undefined {
     return 'video/mp4';
   }
 
-  const asText = buffer.subarray(0, 512).toString('utf8').trimStart();
-  if (/^<\?xml[\s\S]*<svg[\s>]/i.test(asText) || /^<svg[\s>]/i.test(asText)) {
+  const asText = buffer.toString('utf8').trimStart();
+  if (/^(?:<\?xml[\s\S]*?)?(?:<!--[\s\S]*?-->\s*)*<svg[\s>]/i.test(asText)) {
     return 'image/svg+xml';
   }
 
@@ -239,7 +289,7 @@ export function useUpload(
         once: true,
       });
 
-      if (!mutableReq.body) mutableReq.body = {};
+      if (!mutableReq.body) mutableReq.body = Object.create(null);
       mutableReq.files = {};
 
       return new Promise<void>((resolve, reject) => {
@@ -305,7 +355,10 @@ export function useUpload(
                 );
                 finalName = sanitizeFilename(renamed);
               } else if (!config.preserveOriginalName) {
-                finalName = createGeneratedFilename(safeOriginal);
+                finalName = createGeneratedFilename(
+                  safeOriginal,
+                  info.mimeType,
+                );
               }
 
               const currentCount = (fileCounts.get(fieldname) ?? 0) + 1;
@@ -395,6 +448,7 @@ export function useUpload(
         });
 
         busboy.on('field', (name, val) => {
+          if (FORBIDDEN_FIELD_KEYS.has(name)) return;
           mutableReq.body[name] = val;
         });
 

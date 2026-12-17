@@ -24,6 +24,7 @@ import type {
   IRSchema,
   IRType,
   IRTypeRef,
+  IRUnionType,
 } from '../ir/types';
 
 export interface AxiomifyAppIngestOptions {
@@ -35,14 +36,25 @@ export interface AxiomifyAppIngestOptions {
  * Zod schema → JSON Schema conversion (mirrors the approach in
  * packages/openapi/src/generator.ts).
  */
-function zodToJsonSchema(schema: unknown): Record<string, unknown> {
+function zodToJsonSchema(
+  schema: unknown,
+  io: 'input' | 'output' = 'input',
+): Record<string, unknown> {
   const s = schema as {
     toJSONSchema?: (opts?: Record<string, unknown>) => Record<string, unknown>;
   };
   if (typeof s?.toJSONSchema === 'function') {
-    const full = s.toJSONSchema({ target: 'openApi3_1' });
-    const { $schema: _, ...rest } = full;
-    return rest;
+    try {
+      const full = s.toJSONSchema({
+        target: 'openApi3_1',
+        io,
+        unrepresentable: 'any',
+      });
+      const { $schema: _, ...rest } = full;
+      return rest;
+    } catch {
+      return { type: 'object' };
+    }
   }
   // Zod v3 fallback
   try {
@@ -90,12 +102,26 @@ function synthesiseOperationId(method: string, path: string): string {
 let anonCounter = 0;
 
 function jsonSchemaToIRType(js: Record<string, unknown>, ctx: string): IRType {
-  const jsType = js.type as string | undefined;
+  const jsType = Array.isArray(js.type)
+    ? (js.type.find((t) => t !== 'null') ?? js.type[0])
+    : (js.type as string | undefined);
   const jsEnum = js.enum as (string | number)[] | undefined;
   const jsProps = js.properties as
     Record<string, Record<string, unknown>> | undefined;
   const jsItems = js.items as Record<string, unknown> | undefined;
   const jsRequired = js.required as string[] | undefined;
+  const jsOneOf = (js.oneOf || js.anyOf) as
+    Record<string, unknown>[] | undefined;
+
+  if (jsOneOf?.length) {
+    return {
+      id: ctx,
+      kind: 'union',
+      members: jsOneOf.map((m, i) =>
+        jsonSchemaToTypeRef(m, `${ctx}_Union${i}`),
+      ),
+    } as IRUnionType;
+  }
 
   if (jsEnum?.length) {
     const vt =
@@ -148,8 +174,11 @@ function jsonSchemaToTypeRef(
   js: Record<string, unknown>,
   ctx: string,
 ): IRTypeRef {
+  const isNullable =
+    (Array.isArray(js.type) && js.type.includes('null')) ||
+    js.nullable === true;
   const t = jsonSchemaToIRType(js, ctx);
-  return { inline: t };
+  return { inline: t, nullable: isNullable };
 }
 
 function mapJsonSchemaScalar(type: string, format?: string): IRScalar {
@@ -225,7 +254,7 @@ export function ingestAxiomifyApp(
     // Path params
     const pathParams: IRParameter[] = [];
     if (isZodSchema(schema.params)) {
-      const js = zodToJsonSchema(schema.params);
+      const js = zodToJsonSchema(schema.params, 'input');
       const props = (js.properties ?? {}) as Record<
         string,
         Record<string, unknown>
@@ -244,7 +273,7 @@ export function ingestAxiomifyApp(
     // Query params
     const queryParams: IRParameter[] = [];
     if (isZodSchema(schema.query)) {
-      const js = zodToJsonSchema(schema.query);
+      const js = zodToJsonSchema(schema.query, 'input');
       const props = (js.properties ?? {}) as Record<
         string,
         Record<string, unknown>
@@ -264,7 +293,7 @@ export function ingestAxiomifyApp(
     // Request body
     let requestBody: IRRequestBody | undefined;
     if (isZodSchema(schema.body)) {
-      const js = zodToJsonSchema(schema.body);
+      const js = zodToJsonSchema(schema.body, 'input');
       const bodyType = jsonSchemaToIRType(js, `${opId}Request`);
       types.set(bodyType.id, bodyType);
       requestBody = {
@@ -277,7 +306,7 @@ export function ingestAxiomifyApp(
     // Response
     const responses: Record<string, IRResponse> = {};
     if (isZodSchema(schema.response)) {
-      const js = zodToJsonSchema(schema.response);
+      const js = zodToJsonSchema(schema.response, 'output');
       const respType = jsonSchemaToIRType(js, `${opId}Response`);
       types.set(respType.id, respType);
       responses['200'] = {
@@ -296,7 +325,7 @@ export function ingestAxiomifyApp(
         schema.response as Record<string, unknown>,
       )) {
         if (isZodSchema(zodSchema)) {
-          const js = zodToJsonSchema(zodSchema);
+          const js = zodToJsonSchema(zodSchema, 'output');
           const respType = jsonSchemaToIRType(js, `${opId}Response${code}`);
           types.set(respType.id, respType);
           responses[code] = {

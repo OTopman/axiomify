@@ -5,8 +5,10 @@ import pc from 'picocolors';
 import { getUserExternals } from '../../utils/externals';
 import { loadApp } from '../../utils/load-app';
 import { computeImpacts, pendingImpacts } from '../api/sdk-impact';
+import { setAppBaseUrl } from '../api/ws-tester';
 import { performDiscovery, type StudioDiscoveryResult } from '../discovery';
 import { StudioWsServer } from '../server/ws-server';
+import { detectAppBaseUrl } from '../utils/detect-app-url';
 
 export interface SyncEngineOptions {
   entry: string;
@@ -88,6 +90,11 @@ export class StudioSyncEngine {
             // Reload the app and run discovery.
             const loaded = await loadApp(this.options.entry);
             this.lastExports = loaded.exports;
+            const detected = detectAppBaseUrl({
+              app: loaded.app,
+              loadedExports: loaded.exports,
+            });
+            setAppBaseUrl(detected.url);
             const discovery = await performDiscovery(loaded.app);
 
             // Compute SDK changes/impacts

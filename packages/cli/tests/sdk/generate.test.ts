@@ -196,4 +196,86 @@ describe('generated TypeScript SDK contract', () => {
     });
     expect(fetch).toHaveBeenCalledOnce();
   });
+
+  it('percent-encodes path parameters and escapes comments/strings across SDK emitters', async () => {
+    const { JsClientEmitter } =
+      await import('../../src/sdk/generator/targets/javascript/client-emitter');
+    const { PythonClientEmitter } =
+      await import('../../src/sdk/generator/targets/python/client-emitter');
+    const { GoClientEmitter } =
+      await import('../../src/sdk/generator/targets/go/client-emitter');
+    const { DartClientEmitter } =
+      await import('../../src/sdk/generator/targets/dart/client-emitter');
+    const { SwiftClientEmitter } =
+      await import('../../src/sdk/generator/targets/swift/client-emitter');
+    const { KotlinClientEmitter } =
+      await import('../../src/sdk/generator/targets/kotlin/client-emitter');
+
+    const schema: IRSchema = {
+      info: { title: 'Test', version: '1.0.0' },
+      types: new Map(),
+      securitySchemes: new Map(),
+      servers: [],
+      globalSecurity: [],
+      events: [],
+      reactiveContracts: [],
+      endpoints: [
+        {
+          operationId: 'getUser',
+          method: 'GET',
+          path: '/users/{userId}',
+          summary: 'Fetch user */ alert(1) """',
+          description: '',
+          tags: [],
+          transport: 'rest',
+          parameters: [],
+          pathParams: [
+            {
+              name: 'userId',
+              in: 'path',
+              required: true,
+              type: {
+                inline: { kind: 'scalar', id: 'userId', scalar: 'string' },
+              },
+            },
+          ],
+          queryParams: [],
+          headerParams: [],
+          responses: {},
+          security: [],
+        },
+      ],
+    };
+
+    const tsOut = await new TypeScriptGenerator(schema, {
+      packageName: 'test-sdk',
+      outputDir: '/tmp/test-sdk',
+    }).generate();
+    const tsClient = tsOut.find((f) => f.path === 'client.ts')!.content;
+    expect(tsClient).toContain('encodeURIComponent(String(request.userId))');
+    expect(tsClient).not.toContain('Fetch user */');
+
+    const jsClient = new JsClientEmitter(schema).emitAll();
+    expect(jsClient).toContain('encodeURIComponent(String(request.userId))');
+    expect(jsClient).not.toContain('Fetch user */');
+
+    const pyClient = new PythonClientEmitter(schema).emitAll();
+    expect(pyClient).toContain("quote(str(user_id), safe='')");
+    expect(pyClient).not.toContain('alert(1) """');
+
+    const goClient = new GoClientEmitter(schema, 'sdk').emitAll();
+    expect(goClient).toContain('url.PathEscape');
+
+    const dartClient = new DartClientEmitter(schema).emitAll();
+    expect(dartClient).toContain('Uri.encodeComponent');
+
+    const swiftClient = new SwiftClientEmitter(schema).emitAll();
+    expect(swiftClient).toContain('addingPercentEncoding');
+
+    const ktClient = new KotlinClientEmitter(
+      schema,
+      'com.example.sdk',
+    ).emitAll();
+    expect(ktClient).toContain('@Path(value = "userId", encoded = false)');
+  });
 });

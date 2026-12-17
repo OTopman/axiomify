@@ -547,4 +547,25 @@ describe('serveStatic — extra branches', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('blocks symlink directory index.html escaping static root', async () => {
+    const baseDir = `/tmp/axiomify-static-symlink-${Date.now()}`;
+    const publicDir = path.join(baseDir, 'public');
+    const secretFile = path.join(baseDir, 'secret.txt');
+    fs.mkdirSync(path.join(publicDir, 'sub'), { recursive: true });
+    fs.writeFileSync(secretFile, 'SECRET');
+    fs.symlinkSync(secretFile, path.join(publicDir, 'sub', 'index.html'));
+    try {
+      const app = new Axiomify();
+      serveStatic(app, { prefix: '/s', root: publicDir });
+      const route = app.registeredRoutes.find((r: any) => r.path === '/s/*')!;
+      const res = makeRes();
+      const req = makeReq({ params: { '*': 'sub' } });
+      await route.handler(req, res);
+      expect(res.status).toHaveBeenCalledWith(403);
+      expect(res.stream).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(baseDir, { recursive: true, force: true });
+    }
+  });
 });

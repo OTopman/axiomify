@@ -9,8 +9,32 @@
  */
 import { readFile, realpath } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
-import { sendJson } from '../server/http-server';
+import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { readBody, sendJson } from '../server/http-server';
+
+const ALLOWED_SOURCE_EXTENSIONS = new Set([
+  '.ts',
+  '.tsx',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '.mts',
+  '.cts',
+  '.json',
+  '.md',
+  '.yaml',
+  '.yml',
+  '.sql',
+  '.prisma',
+  '.graphql',
+  '.gql',
+]);
+
+const SENSITIVE_FILE_PATTERN =
+  /(?:^|[\\/])(?:\.env(?:\.[^\\/]*)?|\.git(?:[\\/]|$)|axiomify-vault[^\\/]*|.*\.(?:pem|key|p12|pfx))$/i;
+
+const MAX_CONTEXT_LINES = 200;
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -113,10 +137,31 @@ export async function readSourceContext(
       return null;
     }
 
+    const rel = relative(cwdReal, resolved);
+    if (
+      SENSITIVE_FILE_PATTERN.test(rel) ||
+      rel.split(sep).some((seg) => seg === '.git' || seg.startsWith('.env'))
+    ) {
+      return null;
+    }
+
+    const ext = extname(resolved).toLowerCase();
+    if (!ALLOWED_SOURCE_EXTENSIONS.has(ext)) {
+      return null;
+    }
+
+    const clampedContext = Math.max(
+      0,
+      Math.min(
+        MAX_CONTEXT_LINES,
+        Number.isFinite(contextLines) ? Math.floor(contextLines) : 10,
+      ),
+    );
+
     const content = await readFile(resolved, 'utf-8');
     const allLines = content.split('\n');
-    const startLine = Math.max(1, targetLine - contextLines);
-    const endLine = Math.min(allLines.length, targetLine + contextLines);
+    const startLine = Math.max(1, targetLine - clampedContext);
+    const endLine = Math.min(allLines.length, targetLine + clampedContext);
 
     const lines: Array<{ num: number; text: string; isTarget: boolean }> = [];
     for (let i = startLine; i <= endLine; i++) {
@@ -135,15 +180,6 @@ export async function readSourceContext(
 
 // ── HTTP Handlers ────────────────────────────────────────────────────────────
 
-function readBody(req: IncomingMessage): Promise<string> {
-  return new Promise((resolve) => {
-    const chunks: Buffer[] = [];
-    req.on('data', (chunk) => chunks.push(chunk));
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf-8')));
-    req.on('error', () => resolve(''));
-  });
-}
-
 export async function handlePostDebugSource(
   req: IncomingMessage,
   res: ServerResponse,
@@ -153,12 +189,22 @@ export async function handlePostDebugSource(
     const body = JSON.parse(raw);
     const { file, line, context } = body;
 
-    if (!file || !line) {
+    if (!file || typeof file !== 'string' || !line) {
       sendJson(res, { error: 'Missing file or line parameter' }, 400);
       return;
     }
 
-    const result = await readSourceContext(file, line, context || 10);
+    const targetLine = Number(line);
+    if (!Number.isInteger(targetLine) || targetLine < 1) {
+      sendJson(res, { error: 'Invalid line parameter' }, 400);
+      return;
+    }
+
+    const result = await readSourceContext(
+      file,
+      targetLine,
+      typeof context === 'number' ? context : 10,
+    );
     if (!result) {
       sendJson(res, { error: 'Unable to read source file', file }, 404);
       return;
@@ -166,7 +212,9 @@ export async function handlePostDebugSource(
 
     sendJson(res, result);
   } catch (err: any) {
-    sendJson(res, { error: err.message || 'Failed to read source' }, 500);
+    const message = err?.message || 'Failed to read source';
+    const status = message === 'Request body too large' ? 413 : 500;
+    sendJson(res, { error: message }, status);
   }
 }
 

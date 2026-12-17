@@ -1,5 +1,9 @@
 import type { AxiomifyRequest, HttpMethod, RequestState } from '@axiomify/core';
-import { parseCookieHeader, RequestStateImpl } from '@axiomify/core';
+import {
+  parseCookieHeader,
+  RequestStateImpl,
+  sanitizeRequestId,
+} from '@axiomify/core';
 import { Readable } from 'stream';
 import type {
   HttpRequest as UWSRequest,
@@ -71,15 +75,12 @@ export class NativeRequest implements AxiomifyRequest {
 
   get id(): string {
     if (!this._id) {
-      // x-request-id MUST be a single value; if a client/proxy sent it
-      // multiple times take the first (RFC-permissible) value. Anything
-      // else collapses to a generated id.
-      const raw = this.headers['x-request-id'];
-      const upstream = Array.isArray(raw) ? raw[0] : raw;
-      this._id =
-        upstream ?? `${_nativePidHex}-${(++_nativeReqCounter).toString(36)}`;
+      this._id = sanitizeRequestId(
+        this.headers['x-request-id'],
+        () => `${_nativePidHex}-${(++_nativeReqCounter).toString(36)}`,
+      );
     }
-    return this._id;
+    return this._id as string;
   }
 
   /** Lazy query parsing. Multi-value keys preserved as `string[]`. */

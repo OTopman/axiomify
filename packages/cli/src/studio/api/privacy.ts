@@ -49,12 +49,15 @@ export function redactTextForStudio(value: unknown): string {
   if (!keys) return text;
 
   const assignment = new RegExp(
-    `(\\b(?:${keys})\\b\\s*[:=]\\s*)(["']?)([^\\s,;"'\\]}\\)]+)\\2`,
+    `(^|[^a-zA-Z0-9_-])([a-zA-Z0-9_-]*(?:${keys})\\s*[:=]\\s*)(["']?)([^\\s,;"'\\]}\\)]+)\\3`,
     'gi',
   );
-  text = text.replace(assignment, '$1••••••••');
+  text = text.replace(assignment, '$1$2••••••••');
   text = text.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer ••••••••');
-  const queryValue = new RegExp(`([?&](?:${keys})=)[^&#\\s]+`, 'gi');
+  const queryValue = new RegExp(
+    `([?&][a-zA-Z0-9_-]*(?:${keys})=)[^&#\\s]+`,
+    'gi',
+  );
   return text.replace(queryValue, '$1••••••••');
 }
 
@@ -62,22 +65,28 @@ export function redactTextForStudio(value: unknown): string {
 export function redactForStudio(
   value: unknown,
   key = '',
-  seen = new WeakSet<object>(),
+  ancestors = new WeakSet<object>(),
 ): unknown {
   if (key && sensitiveKey(key)) return '••••••••';
+  if (typeof value === 'string') return redactTextForStudio(value);
   if (Array.isArray(value))
-    return value.map((item) => redactForStudio(item, '', seen));
+    return value.map((item) => redactForStudio(item, '', ancestors));
   if (value && typeof value === 'object') {
-    if (seen.has(value as object)) return '[Circular]';
-    seen.add(value as object);
-    return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>).map(
-        ([entryKey, entryValue]) => [
-          entryKey,
-          redactForStudio(entryValue, entryKey, seen),
-        ],
-      ),
-    );
+    const obj = value as object;
+    if (ancestors.has(obj)) return '[Circular]';
+    ancestors.add(obj);
+    try {
+      return Object.fromEntries(
+        Object.entries(value as Record<string, unknown>).map(
+          ([entryKey, entryValue]) => [
+            entryKey,
+            redactForStudio(entryValue, entryKey, ancestors),
+          ],
+        ),
+      );
+    } finally {
+      ancestors.delete(obj);
+    }
   }
   return value;
 }

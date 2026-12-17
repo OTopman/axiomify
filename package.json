@@ -23,6 +23,7 @@
     "build:testing": "npm run build -w @axiomify/testing",
     "build:studio-ui": "npm run build -w @axiomify/studio-ui",
     "build:serverless": "npm run build -w @axiomify/serverless",
+    "typecheck": "node scripts/typecheck-workspace.mjs",
     "clean": "rm -rf packages/*/dist && rm -rf packages/*/.tsconfig.tsbuildinfo",
     "test": "vitest run",
     "test:watch": "vitest",

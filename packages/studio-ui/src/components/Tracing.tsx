@@ -4,6 +4,8 @@ import {
   Check,
   Copy,
   Layers,
+  PanelLeftClose,
+  PanelLeftOpen,
   Search,
   Trash2,
 } from 'lucide-react';
@@ -33,6 +35,7 @@ export const TracingPanel: React.FC = () => {
   const [traces, setTraces] = useState<StudioTrace[]>([]);
   const [selectedTrace, setSelectedTrace] = useState<StudioTrace | null>(null);
   const [selectedSpan, setSelectedSpan] = useState<StudioSpan | null>(null);
+  const [traceStreamCollapsed, setTraceStreamCollapsed] = useState(false);
   const [searchPath, setSearchPath] = useState('');
   const [errorsOnly, setErrorsOnly] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -214,17 +217,36 @@ export const TracingPanel: React.FC = () => {
       <div
         style={{
           display: 'grid',
-          gridTemplateColumns: '320px 1fr',
+          gridTemplateColumns: traceStreamCollapsed ? '28px 1fr' : '320px 1fr',
           gap: '16px',
           flex: 1,
           minHeight: 0,
           overflow: 'hidden',
         }}
       >
+        {/* Collapsed Rail for Trace Stream */}
+        {traceStreamCollapsed && (
+          <div
+            role="button"
+            tabIndex={0}
+            className="collapsed-section-rail left"
+            style={{ borderRadius: 'var(--radius-md)' }}
+            onClick={() => setTraceStreamCollapsed(false)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ')
+                setTraceStreamCollapsed(false);
+            }}
+            title="Click to expand Traces stream"
+          >
+            <PanelLeftOpen size={14} />
+            <span className="rail-label">Traces ({traces.length})</span>
+          </div>
+        )}
+
         {/* Left Side: Trace Stream */}
         <div
           style={{
-            display: 'flex',
+            display: traceStreamCollapsed ? 'none' : 'flex',
             flexDirection: 'column',
             background: 'var(--bg-secondary)',
             border: '1px solid var(--border)',
@@ -242,6 +264,39 @@ export const TracingPanel: React.FC = () => {
               gap: '8px',
             }}
           >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+              }}
+            >
+              <span
+                style={{
+                  fontSize: '11px',
+                  fontWeight: 700,
+                  textTransform: 'uppercase',
+                  letterSpacing: '0.06em',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                Traces ({traces.length})
+              </span>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{
+                  padding: '3px 5px',
+                  color: 'var(--text-muted)',
+                  height: 'auto',
+                }}
+                onClick={() => setTraceStreamCollapsed(true)}
+                title="Collapse Traces Stream"
+              >
+                <PanelLeftClose size={13} />
+              </button>
+            </div>
+
             <div style={{ position: 'relative' }}>
               <Search
                 size={12}
@@ -500,7 +555,31 @@ export const TracingPanel: React.FC = () => {
                   gap: '10px',
                 }}
               >
-                <div>
+                <div
+                  style={{ display: 'flex', alignItems: 'center', gap: '10px' }}
+                >
+                  {traceStreamCollapsed && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      style={{
+                        padding: '4px 8px',
+                        fontSize: '11px',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '5px',
+                        color: 'var(--text-secondary)',
+                      }}
+                      onClick={() => setTraceStreamCollapsed(false)}
+                      title="Expand Traces Stream"
+                    >
+                      <PanelLeftOpen
+                        size={13}
+                        style={{ color: 'var(--accent)' }}
+                      />
+                      <span>Traces</span>
+                    </button>
+                  )}
                   <div
                     style={{
                       fontSize: '14px',
@@ -972,8 +1051,28 @@ export const TracingPanel: React.FC = () => {
                 justifyContent: 'center',
                 color: 'var(--text-muted)',
                 gap: '8px',
+                position: 'relative',
               }}
             >
+              {traceStreamCollapsed && (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{
+                    position: 'absolute',
+                    top: '12px',
+                    left: '12px',
+                    fontSize: '11px',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '5px',
+                  }}
+                  onClick={() => setTraceStreamCollapsed(false)}
+                >
+                  <PanelLeftOpen size={13} style={{ color: 'var(--accent)' }} />
+                  <span>Traces</span>
+                </button>
+              )}
               <Activity size={32} style={{ opacity: 0.3 }} />
               <div>
                 Select a trace from the left panel to inspect the execution

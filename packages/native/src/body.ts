@@ -1,3 +1,4 @@
+import type { Readable } from 'node:stream';
 import type { HttpResponse as UWSResponse } from 'uWebSockets.js';
 import { fastParseQuery } from './query';
 
@@ -68,20 +69,25 @@ export const simdjsonAvailable = _simdParse !== null;
 export function readBody(
   res: UWSResponse,
   maxSize: number,
-  onAborted: () => void,
+  onAborted?: () => void,
+  registerAbort = true,
 ): Promise<{ raw: Buffer; tooLarge: boolean } | null> {
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
     let totalSize = 0;
     let settled = false;
 
-    res.onAborted(() => {
+    const abortHandler = () => {
       if (!settled) {
         settled = true;
-        onAborted();
+        onAborted?.();
         resolve(null);
       }
-    });
+    };
+
+    if (registerAbort) {
+      res.onAborted(abortHandler);
+    }
 
     res.onData((ab: ArrayBuffer, isLast: boolean) => {
       if (settled) return;
@@ -100,7 +106,7 @@ export function readBody(
       if (isLast) {
         settled = true;
         if (chunks.length === 0) {
-          resolve(null);
+          resolve({ raw: Buffer.alloc(0), tooLarge: false });
         } else if (chunks.length === 1) {
           resolve({ raw: chunks[0], tooLarge: false });
         } else {
@@ -109,6 +115,50 @@ export function readBody(
       }
     });
   });
+}
+
+/**
+ * Pipes uWS incoming chunks directly into a Node `Readable` stream without
+ * buffering the whole payload in RAM (critical for multipart/file uploads).
+ */
+export function pipeUwsBodyToStream(
+  res: UWSResponse,
+  stream: Readable,
+  maxSize: number,
+  onTooLarge: () => void,
+): { abort: () => void } {
+  let totalSize = 0;
+  let ended = false;
+
+  res.onData((ab: ArrayBuffer, isLast: boolean) => {
+    if (ended) return;
+    const chunk = Buffer.from(ab.slice(0));
+    totalSize += chunk.byteLength;
+    if (totalSize > maxSize) {
+      ended = true;
+      onTooLarge();
+      stream.destroy(
+        new Error(`Request body exceeds maxBodySize (${maxSize})`),
+      );
+      return;
+    }
+    if (chunk.byteLength > 0) {
+      stream.push(chunk);
+    }
+    if (isLast) {
+      ended = true;
+      stream.push(null);
+    }
+  });
+
+  return {
+    abort: () => {
+      if (!ended) {
+        ended = true;
+        stream.destroy(new Error('Client aborted request'));
+      }
+    },
+  };
 }
 
 /**

@@ -1,4 +1,10 @@
-import { AlertTriangle, CheckCircle2, Flame } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Flame,
+  PanelLeftClose,
+  PanelLeftOpen,
+} from 'lucide-react';
 import React, { useEffect, useRef, useState } from 'react';
 import { apiFetch } from '../utils/api';
 
@@ -48,6 +54,7 @@ export const ProfilerPanel: React.FC<ProfilerPanelProps> = () => {
   const [sessionData, setSessionData] = useState<any | null>(null);
   const [selectedRequestId, setSelectedRequestId] = useState<string>('');
   const [searchPath, setSearchPath] = useState('');
+  const [requestsCollapsed, setRequestsCollapsed] = useState(false);
   const [methodFilter, setMethodFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'success' | 'error'>(
     'ALL',
@@ -412,13 +419,32 @@ export const ProfilerPanel: React.FC<ProfilerPanelProps> = () => {
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: '360px 1fr',
+            gridTemplateColumns: requestsCollapsed ? '28px 1fr' : '360px 1fr',
             gap: '24px',
             minHeight: '650px',
             height: 'auto',
             textAlign: 'left',
           }}
         >
+          {/* Collapsed Rail for Request List */}
+          {requestsCollapsed && (
+            <div
+              role="button"
+              tabIndex={0}
+              className="collapsed-section-rail left"
+              style={{ borderRadius: 'var(--radius-md)' }}
+              onClick={() => setRequestsCollapsed(false)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ')
+                  setRequestsCollapsed(false);
+              }}
+              title="Click to expand Requests list"
+            >
+              <PanelLeftOpen size={14} />
+              <span className="rail-label">Requests ({entries.length})</span>
+            </div>
+          )}
+
           {/* Left Panel: Request list */}
           <div
             style={{
@@ -426,11 +452,44 @@ export const ProfilerPanel: React.FC<ProfilerPanelProps> = () => {
               border: '1px solid var(--border)',
               borderRadius: 'var(--radius-md)',
               padding: '16px',
-              display: 'flex',
+              display: requestsCollapsed ? 'none' : 'flex',
               flexDirection: 'column',
               gap: '12px',
             }}
           >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+              }}
+            >
+              <span
+                style={{
+                  fontSize: '11px',
+                  fontWeight: 700,
+                  textTransform: 'uppercase',
+                  letterSpacing: '0.06em',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                Requests ({filteredEntries.length})
+              </span>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{
+                  padding: '3px 5px',
+                  color: 'var(--text-muted)',
+                  height: 'auto',
+                }}
+                onClick={() => setRequestsCollapsed(true)}
+                title="Collapse Requests list"
+              >
+                <PanelLeftClose size={13} />
+              </button>
+            </div>
+
             <input
               className="search-input"
               type="text"
@@ -613,6 +672,36 @@ export const ProfilerPanel: React.FC<ProfilerPanelProps> = () => {
           <div
             style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}
           >
+            {requestsCollapsed && (
+              <div
+                style={{
+                  padding: '8px 12px',
+                  background: 'var(--bg-secondary)',
+                  border: '1px solid var(--border)',
+                  borderRadius: 'var(--radius-sm)',
+                  display: 'flex',
+                  alignItems: 'center',
+                }}
+              >
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{
+                    padding: '4px 8px',
+                    fontSize: '11px',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '5px',
+                    color: 'var(--text-secondary)',
+                  }}
+                  onClick={() => setRequestsCollapsed(false)}
+                  title="Expand Requests list"
+                >
+                  <PanelLeftOpen size={13} style={{ color: 'var(--accent)' }} />
+                  <span style={{ fontWeight: 500 }}>Requests</span>
+                </button>
+              </div>
+            )}
             {selectedRequest ? (
               <>
                 {/* SVG Stacked Flame Chart card */}

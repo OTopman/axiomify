@@ -113,13 +113,19 @@ function parseRange(
   // suffix-length form: bytes=-N (final N bytes)
   if (startStr === '') {
     const suffix = Number(endStr);
+    if (!Number.isSafeInteger(suffix) || suffix < 0) return 'unsatisfiable';
     if (suffix === 0 || size === 0) return 'unsatisfiable';
     return { start: Math.max(0, size - suffix), end: size - 1 };
   }
 
   const start = Number(startStr);
-  if (start >= size) return 'unsatisfiable';
-  const end = endStr === '' ? size - 1 : Math.min(Number(endStr), size - 1);
+  if (!Number.isSafeInteger(start) || start >= size) return 'unsatisfiable';
+  let end = size - 1;
+  if (endStr !== '') {
+    const parsedEnd = Number(endStr);
+    if (!Number.isSafeInteger(parsedEnd)) return 'unsatisfiable';
+    end = Math.min(parsedEnd, size - 1);
+  }
   // last-byte-pos < first-byte-pos is invalid — ignore the header (RFC 9110 §14.1.1).
   if (end < start) return null;
   return { start, end };
@@ -207,11 +213,25 @@ export function serveStatic(app: Axiomify, options: StaticOptions): void {
         // Directory: try serving index.html when serveIndex is enabled
         if (stat.isDirectory()) {
           if (!serveIndex) return res.status(403).send(null, 'Forbidden');
-          const indexPath = path.join(realPath, 'index.html');
+          const indexCandidate = path.join(realPath, 'index.html');
           try {
-            const idxStat = await fs.promises.stat(indexPath);
+            const indexReal = await realpathSafe(indexCandidate);
+            if (
+              indexReal !== rootReal &&
+              !indexReal.startsWith(rootReal + path.sep)
+            ) {
+              return res.status(403).send(null, 'Forbidden');
+            }
+            const idxStat = await fs.promises.stat(indexReal);
             if (!idxStat.isFile())
               return res.status(404).send(null, 'File not found');
+            const idxIno = idxStat.ino ?? 0;
+            const idxEtag = `W/"${idxIno.toString(16)}-${idxStat.size.toString(16)}-${idxStat.mtime.getTime().toString(16)}"`;
+            res.header('Last-Modified', idxStat.mtime.toUTCString());
+            res.header('ETag', idxEtag);
+            if (req.headers['if-none-match'] === idxEtag) {
+              return res.status(304).sendRaw('');
+            }
             res.header('Cache-Control', cacheControl);
             res.header('Content-Length', String(idxStat.size));
             res.header('X-Content-Type-Options', 'nosniff');
@@ -222,7 +242,7 @@ export function serveStatic(app: Axiomify, options: StaticOptions): void {
               );
             }
             res.stream(
-              fs.createReadStream(indexPath),
+              fs.createReadStream(indexReal),
               'text/html; charset=utf-8',
             );
           } catch {

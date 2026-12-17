@@ -10,10 +10,10 @@ import pc from 'picocolors';
 import { CompilerPipeline } from '../../sdk/compiler/pipeline';
 import { GeneratorRegistry } from '../../sdk/generator';
 import {
+  ingestAsyncApi,
   ingestAxiomifyApp,
   ingestGraphQL,
   ingestOpenApi,
-  ingestAsyncApi,
 } from '../../sdk/ingest';
 import { symbols } from '../../utils/format';
 import { loadApp } from '../../utils/load-app';
@@ -211,8 +211,17 @@ export async function generateSdk(opts: GenerateOptions): Promise<boolean> {
           console.log(pc.dim(`      - ${f.path} (${f.content.length} bytes)`));
       } else {
         await fs.mkdir(outDir, { recursive: true });
+        const outDirReal = await fs.realpath(outDir).catch(() => outDir);
+        const safeOutPrefix = outDirReal.endsWith(path.sep)
+          ? outDirReal
+          : outDirReal + path.sep;
         for (const f of files) {
-          const fullPath = path.join(outDir, f.path);
+          const fullPath = path.resolve(outDirReal, f.path);
+          if (fullPath !== outDirReal && !fullPath.startsWith(safeOutPrefix)) {
+            throw new Error(
+              `Generated file path "${f.path}" escapes output directory "${outDirReal}".`,
+            );
+          }
           await fs.mkdir(path.dirname(fullPath), { recursive: true });
           await fs.writeFile(fullPath, f.content, 'utf8');
           console.log(pc.dim(`      Wrote ${f.path}`));

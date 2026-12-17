@@ -255,9 +255,11 @@ export function useOpenAPI(app: Axiomify, options: SwaggerPluginOptions): void {
     res.status(200).sendRaw(html, 'text/html');
   };
 
-  app.route({
-    method: 'GET',
-    path: prefix,
-    handler: docsHandler,
-  });
+  for (const docsPath of docsPaths) {
+    app.route({
+      method: 'GET',
+      path: docsPath,
+      handler: docsHandler,
+    });
+  }
 }

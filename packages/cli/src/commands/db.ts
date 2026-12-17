@@ -15,11 +15,11 @@
  * declared in the manifest. Shell strings are spawned with inherited stdio
  * and their exit code is propagated; functions are awaited.
  */
+import type { Command } from 'commander';
 import { spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import pc from 'picocolors';
-import type { Command } from 'commander';
 import { symbols } from '../utils/format';
 
 export type DbAction = 'migrate' | 'seed' | 'generate';
@@ -80,15 +80,15 @@ export async function loadManifestFallback(
   if (hasJson && hasMjs) {
     throw new Error(
       `Found both ${MANIFEST_JSON} and ${MANIFEST_MJS} in ${cwd}. ` +
-        'Keep exactly one manifest and delete the other.',
+      'Keep exactly one manifest and delete the other.',
     );
   }
   if (hasMjs) {
     throw new Error(
       `${MANIFEST_MJS} manifests require @axiomify/db (they can export ` +
-        'function commands). Install it:\n  ' +
-        pc.cyan('npm install @axiomify/db') +
-        `\nor convert the manifest to ${MANIFEST_JSON} with shell-string commands.`,
+      'function commands). Install it:\n  ' +
+      pc.cyan('npm install @axiomify/db') +
+      `\nor convert the manifest to ${MANIFEST_JSON} with shell-string commands.`,
     );
   }
   if (!hasJson) return null;
@@ -110,7 +110,7 @@ export async function loadManifestFallback(
   if (config.version !== 1) {
     throw new Error(
       `Invalid db manifest (${jsonPath}): unsupported version ` +
-        `${JSON.stringify(config.version)}. This CLI supports schema version 1.`,
+      `${JSON.stringify(config.version)}. This CLI supports schema version 1.`,
     );
   }
   const commands: Partial<Record<DbAction, DbCommandValue>> = {};
@@ -128,14 +128,14 @@ export async function loadManifestFallback(
       if (!(DB_ACTIONS as readonly string[]).includes(name)) {
         throw new Error(
           `Invalid db manifest (${jsonPath}): unknown command "${name}". ` +
-            `Allowed commands: ${DB_ACTIONS.join(', ')}.`,
+          `Allowed commands: ${DB_ACTIONS.join(', ')}.`,
         );
       }
       if (cmd === undefined) continue;
       if (typeof cmd !== 'string' || cmd.trim() === '') {
         throw new Error(
           `Invalid db manifest (${jsonPath}): command "${name}" must be a ` +
-            'non-empty shell string (JSON manifests cannot express functions).',
+          'non-empty shell string (JSON manifests cannot express functions).',
         );
       }
       commands[name as DbAction] = cmd;
@@ -174,13 +174,87 @@ export async function loadManifest(
 
 // ─── Execution ───────────────────────────────────────────────────────────────
 
-function runShell(command: string, cwd: string): Promise<number> {
+function tokenizeCommand(command: string): string[] | null {
+  if (/[\x00\r\n`]|&&|\|\||[;|><]|\$\(/.test(command)) {
+    return null;
+  }
+  const args: string[] = [];
+  let current = '';
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  let hasToken = false;
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      hasToken = true;
+      continue;
+    }
+    if (!inSingle && ch === '\\') {
+      escaped = true;
+      hasToken = true;
+      continue;
+    }
+    if (!inDouble && ch === "'") {
+      inSingle = !inSingle;
+      hasToken = true;
+      continue;
+    }
+    if (!inSingle && ch === '"') {
+      inDouble = !inDouble;
+      hasToken = true;
+      continue;
+    }
+    if (!inSingle && !inDouble && /\s/.test(ch)) {
+      if (hasToken) {
+        args.push(current);
+        current = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+
+  if (inSingle || inDouble || escaped) {
+    return null;
+  }
+  if (hasToken) {
+    args.push(current);
+  }
+  return args.length > 0 ? args : null;
+}
+
+function runCommand(command: string, cwd: string): Promise<number> {
   return new Promise((resolve) => {
-    const child = spawn(command, {
-      cwd,
-      shell: true,
-      stdio: 'inherit',
-    });
+    if (/[\x00\r\n]/.test(command)) {
+      console.error(
+        pc.red('✗ Invalid control characters in database command.'),
+      );
+      resolve(1);
+      return;
+    }
+
+    const argv = tokenizeCommand(command);
+    if (argv && argv[0] === 'node') {
+      argv[0] = process.execPath;
+    }
+    const child = argv
+      ? spawn(argv[0], argv.slice(1), {
+        cwd,
+        shell: false,
+        stdio: 'inherit',
+      })
+      : spawn(command, {
+        cwd,
+        shell: true,
+        stdio: 'inherit',
+      });
+
     child.on('error', (err) => {
       console.error(pc.red('✗ Failed to spawn command:'), err.message);
       resolve(1);
@@ -219,9 +293,9 @@ export async function runDbAction(
       pc.red(
         `✗ No ${MANIFEST_JSON} or ${MANIFEST_MJS} manifest found in ${cwd}.`,
       ) +
-        `\n\n  Create ${pc.cyan(MANIFEST_JSON)} to declare your database workflow:\n\n` +
-        SUGGESTED_MANIFEST.replace(/^/gm, '  ') +
-        '\n',
+      `\n\n  Create ${pc.cyan(MANIFEST_JSON)} to declare your database workflow:\n\n` +
+      SUGGESTED_MANIFEST.replace(/^/gm, '  ') +
+      '\n',
     );
     return 1;
   }
@@ -231,10 +305,10 @@ export async function runDbAction(
     const configured = DB_ACTIONS.filter((a) => manifest!.commands[a]);
     console.error(
       pc.red(`✗ No "${action}" command is configured in ${manifest.path}.`) +
-        (configured.length
-          ? `\n  Configured commands: ${configured.map((c) => pc.cyan(c)).join(', ')}`
-          : '\n  The manifest declares no commands.') +
-        `\n  Add it under ${pc.cyan(`"commands": { "${action}": "..." }`)} (schema v1).`,
+      (configured.length
+        ? `\n  Configured commands: ${configured.map((c) => pc.cyan(c)).join(', ')}`
+        : '\n  The manifest declares no commands.') +
+      `\n  Add it under ${pc.cyan(`"commands": { "${action}": "..." }`)} (schema v1).`,
     );
     return 1;
   }
@@ -242,14 +316,14 @@ export async function runDbAction(
   if (opts.dryRun) {
     console.log(
       `${symbols.info} ${pc.bold(`db ${action}`)} ${pc.dim('(dry-run)')} would run: ` +
-        pc.cyan(describeCommand(cmd)),
+      pc.cyan(describeCommand(cmd)),
     );
     return 0;
   }
 
   if (typeof cmd === 'string') {
     console.log(`${symbols.arrow} ${pc.bold(`db ${action}`)}: ${pc.cyan(cmd)}`);
-    const code = await runShell(cmd, cwd);
+    const code = await runCommand(cmd, cwd);
     if (code === 0) {
       console.log(`${symbols.ok} db ${action} completed`);
     } else {
@@ -271,7 +345,7 @@ export async function runDbAction(
   } catch (err) {
     console.error(
       `${symbols.fail} db ${action} failed: ` +
-        (err instanceof Error ? err.message : String(err)),
+      (err instanceof Error ? err.message : String(err)),
     );
     return 1;
   }
@@ -355,16 +429,16 @@ export async function dbStatus(opts: DbCmdOptions = {}): Promise<number> {
   if (manifest) {
     console.log(
       `  ${symbols.ok} Manifest: ${pc.cyan(path.relative(cwd, manifest.path) || manifest.path)} ` +
-        pc.dim(`(${manifest.format})`),
+      pc.dim(`(${manifest.format})`),
     );
     console.log();
     for (const action of DB_ACTIONS) {
       const cmd = manifest.commands[action];
       console.log(
         `    ${pc.bold(action.padEnd(8))} ` +
-          (cmd !== undefined
-            ? pc.cyan(describeCommand(cmd))
-            : pc.dim('not configured')),
+        (cmd !== undefined
+          ? pc.cyan(describeCommand(cmd))
+          : pc.dim('not configured')),
       );
     }
     console.log();
@@ -381,7 +455,7 @@ export async function dbStatus(opts: DbCmdOptions = {}): Promise<number> {
     for (const hint of hints) {
       console.log(
         `  ${symbols.info} Detected ${pc.bold(hint.orm)} ` +
-          pc.dim(`(${hint.evidence})`),
+        pc.dim(`(${hint.evidence})`),
       );
     }
     const first = hints[0];

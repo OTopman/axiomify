@@ -7,12 +7,16 @@
  * emits via `res.sendRaw(entry.payload, entry.contentType)`.
  */
 export interface CacheEntry {
-  /** Final response body, exactly as sent to the client. */
+  /** Final response body (UTF-8 string or base64-encoded binary when `isBinary: true`). */
   payload: string;
+  /** True when `payload` holds base64-encoded binary bytes from a Buffer response. */
+  isBinary?: boolean;
   /** HTTP status the response was sent with. */
   statusCode: number;
   /** Content-Type the response was sent with. */
   contentType: string;
+  /** Custom response headers preserved across cache hits. */
+  headers?: Record<string, string>;
   /** ETag computed (or set by the handler) for this payload, if any. */
   etag?: string;
   /** Epoch-ms timestamp of when the entry was written. */

@@ -3,9 +3,12 @@ import {
   Axiomify,
   AxiomifyRequest,
   AxiomifyResponse,
+  HEADER_INJECTION_PATTERN,
   makeSerialize,
   parseCookieHeader,
   RequestStateImpl,
+  resolveClientIp,
+  sanitizeRequestId,
   serializeCookie,
   type SerializerInput,
 } from '@axiomify/core';
@@ -29,12 +32,18 @@ export interface ServerlessAdapterOptions {
    * @default false
    */
   trustProxy?: boolean;
+  /**
+   * Predicate approving trusted proxy hops when walking `X-Forwarded-For`
+   * right-to-left. Defaults to treating all hops as untrusted unless provided.
+   */
+  proxyIpValidator?: (ip: string) => boolean;
 }
 
 export class ServerlessAdapter {
   private readonly _lockToken = ADAPTER_LOCK_TOKEN;
   private readonly _maxBodySize: number;
   private readonly _trustProxy: boolean;
+  private readonly _proxyIpValidator?: (ip: string) => boolean;
   private readonly _serialize: (input: SerializerInput) => unknown;
 
   constructor(
@@ -44,6 +53,7 @@ export class ServerlessAdapter {
     this.app.lockRoutes(ADAPTER_LOCK_TOKEN, '@axiomify/serverless');
     this._maxBodySize = options.maxBodySize ?? 1_048_576;
     this._trustProxy = options.trustProxy ?? false;
+    this._proxyIpValidator = options.proxyIpValidator;
     // Capture the configured serializer after routes are locked, mirroring the
     // native adapter, so serverless responses share the same envelope shape.
     this._serialize = makeSerialize(this.app.serializer);
@@ -102,7 +112,12 @@ export class ServerlessAdapter {
 
   public async handle(request: Request): Promise<Response> {
     const method = (request.method || 'GET').toUpperCase() as any;
-    const parsedUrl = new URL(request.url);
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(request.url, 'http://localhost');
+    } catch {
+      return new Response('Bad Request', { status: 400 });
+    }
     const path = parsedUrl.pathname;
     const url = parsedUrl.pathname + parsedUrl.search;
 
@@ -121,9 +136,17 @@ export class ServerlessAdapter {
       }
     }
 
-    const headers: Record<string, string | string[]> = {};
+    const headers: Record<string, string | string[]> = Object.create(null);
     request.headers.forEach((value, key) => {
-      headers[key.toLowerCase()] = value;
+      const k = key.toLowerCase();
+      const existing = headers[k];
+      if (existing === undefined) {
+        headers[k] = value;
+      } else if (Array.isArray(existing)) {
+        existing.push(value);
+      } else {
+        headers[k] = [existing, value];
+      }
     });
 
     // Read body if method allows payload
@@ -178,19 +201,42 @@ export class ServerlessAdapter {
       }
     }
 
-    // L2 (CWE-348): X-Forwarded-For is client-controlled, so only trust it
-    // when explicitly running behind a proxy. Otherwise do not populate ip
-    // from the header (the Fetch Request API exposes no socket-level source).
-    const ip = this._trustProxy
-      ? (headers['x-forwarded-for'] as string) || ''
-      : '';
+    // Derive client IP from X-Forwarded-For only when trustProxy is true,
+    // picking the rightmost untrusted hop instead of trusting the entire raw header.
+    let ip = '';
+    if (this._trustProxy) {
+      const xff = headers['x-forwarded-for'];
+      const firstXff = Array.isArray(xff) ? xff.join(',') : xff;
+      if (firstXff) {
+        if (this._proxyIpValidator) {
+          const hops = firstXff
+            .split(',')
+            .map((h) => h.trim())
+            .filter(Boolean);
+          for (let i = hops.length - 1; i >= 0; i--) {
+            if (!this._proxyIpValidator(hops[i])) {
+              ip = hops[i];
+              break;
+            }
+          }
+        } else {
+          const hops = firstXff
+            .split(',')
+            .map((h) => h.trim())
+            .filter(Boolean);
+          ip = hops[hops.length - 1] ?? '';
+        }
+      }
+      if (!ip && this._proxyIpValidator) {
+        ip = resolveClientIp('', xff, this._proxyIpValidator);
+      }
+    }
 
     // Lazy cookie parsing — the header is only parsed on first access.
     let parsedRequestCookies: Record<string, string> | undefined;
 
     const req: AxiomifyRequest = {
-      // L3 (CWE-338): use a cryptographically strong id instead of Math.random.
-      id: (headers['x-request-id'] as string) || randomUUID(),
+      id: sanitizeRequestId(headers['x-request-id'], () => randomUUID()),
       method,
       url,
       path,
@@ -202,9 +248,11 @@ export class ServerlessAdapter {
       state: new RequestStateImpl(),
       raw: request,
       stream: rawBody ? Readable.from(rawBody) : Readable.from([]),
+      signal: request.signal,
       get cookies() {
+        const cookieHdr = headers['cookie'];
         return (parsedRequestCookies ??= parseCookieHeader(
-          (headers['cookie'] as string) ?? '',
+          Array.isArray(cookieHdr) ? cookieHdr.join('; ') : (cookieHdr ?? ''),
         ));
       },
     };
@@ -239,6 +287,14 @@ export class ServerlessAdapter {
           return this;
         },
         header(key, value) {
+          if (
+            HEADER_INJECTION_PATTERN.test(key) ||
+            HEADER_INJECTION_PATTERN.test(value)
+          ) {
+            throw new Error(
+              '[@axiomify/serverless] header() rejected CR/LF/NUL in name or value (response splitting prevention)',
+            );
+          }
           responseHeaders.set(key, value);
           return this;
         },
@@ -313,6 +369,11 @@ export class ServerlessAdapter {
         },
         sendRaw(payload, contentType) {
           if (headersSent) return;
+          if (contentType && HEADER_INJECTION_PATTERN.test(contentType)) {
+            throw new Error(
+              '[@axiomify/serverless] sendRaw() rejected CR/LF/NUL in contentType (response splitting prevention)',
+            );
+          }
           headersSent = true;
 
           responseBody = payload;
@@ -333,6 +394,11 @@ export class ServerlessAdapter {
         },
         stream(readable, contentType) {
           if (headersSent) return;
+          if (contentType && HEADER_INJECTION_PATTERN.test(contentType)) {
+            throw new Error(
+              '[@axiomify/serverless] stream() rejected CR/LF/NUL in contentType (response splitting prevention)',
+            );
+          }
           headersSent = true;
 
           if (contentType) {

@@ -1,6 +1,6 @@
 {
   "name": "@axiomify/core",
-  "version": "7.1.0",
+  "version": "7.2.0",
   "description": "Axiomify framework core — router, AJV-compiled Zod validation, hook manager, dispatcher, module system. The foundation @axiomify/* packages build on.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -20,7 +20,17 @@
     "test": "vitest run tests --config ../../vitest.config.mts"
   },
   "peerDependencies": {
-    "zod": ">=3.20 <5"
+    "zod": ">=3.20 <5",
+    "@axiomify/vault": "^7.0.0",
+    "zod-to-json-schema": ">=3.20"
+  },
+  "peerDependenciesMeta": {
+    "@axiomify/vault": {
+      "optional": true
+    },
+    "zod-to-json-schema": {
+      "optional": true
+    }
   },
   "dependencies": {
     "ajv": "^8.20.0",

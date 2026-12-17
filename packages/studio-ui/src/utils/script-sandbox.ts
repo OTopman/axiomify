@@ -213,12 +213,15 @@ export function createExpectation(actual: any, isNot = false): Expectation {
     },
   };
 
-  return {
-    ...matchers,
-    get not() {
+  Object.defineProperty(matchers, 'not', {
+    get() {
       return createExpectation(actual, !isNot);
     },
-  };
+    configurable: true,
+    enumerable: true,
+  });
+
+  return matchers as Expectation;
 }
 
 export interface SandboxContextOptions {
@@ -228,267 +231,7 @@ export interface SandboxContextOptions {
   timeoutMs?: number;
 }
 
-/**
- * Execute user-provided script in an isolated context.
- */
-/**
- * Internal sandbox logic executed either in a Web Worker or in-process.
- */
-async function runSandboxInternal(
-  script: string,
-  options: SandboxContextOptions,
-): Promise<ScriptExecutionResult> {
-  const startTime = Date.now();
-  const logs: string[] = [];
-  const tests: TestAssertion[] = [];
-
-  // Clone environment to track mutations
-  const envMap: Record<string, string> = { ...(options.environment || {}) };
-  const mutatedEnv: Record<string, string> = {};
-
-  // Clone request to allow mutation in pre-request
-  const requestClone: ScriptRequest = {
-    url: options.request.url,
-    method: options.request.method,
-    headers: { ...options.request.headers },
-    body:
-      typeof options.request.body === 'object' && options.request.body !== null
-        ? JSON.parse(JSON.stringify(options.request.body))
-        : options.request.body,
-    params: { ...options.request.params },
-  };
-
-  // Prepare response object if present
-  let responseData = options.response?.data;
-  const responseText = options.response?.text;
-  if (options.response && responseData === undefined && responseText) {
-    try {
-      responseData = JSON.parse(responseText);
-    } catch {
-      responseData = null;
-    }
-  }
-
-  const responseObj = options.response
-    ? {
-      status: options.response.status,
-      statusText: options.response.statusText,
-      headers: { ...options.response.headers },
-      responseTime: options.response.responseTime,
-      json: () => responseData,
-      text: () => responseText ?? JSON.stringify(responseData),
-    }
-    : undefined;
-
-  const pendingPromises: Promise<any>[] = [];
-
-  // Build the Axiomify scope object
-  const axiomify = {
-    request: requestClone,
-    response: responseObj,
-    env: {
-      get: (key: string) => envMap[key],
-      set: (key: string, value: any) => {
-        const valStr = String(value);
-        envMap[key] = valStr;
-        mutatedEnv[key] = valStr;
-      },
-      unset: (key: string) => {
-        delete envMap[key];
-        mutatedEnv[key] = '';
-      },
-      toObject: () => ({ ...envMap }),
-    },
-    test: (name: string, fn: () => void | Promise<void>) => {
-      const testStart = Date.now();
-      try {
-        const res = fn();
-        if (res && typeof (res as any).then === 'function') {
-          pendingPromises.push(
-            (res as Promise<void>)
-              .then(() => {
-                tests.push({
-                  name,
-                  passed: true,
-                  durationMs: Date.now() - testStart,
-                });
-              })
-              .catch((err: any) => {
-                tests.push({
-                  name,
-                  passed: false,
-                  error: err?.message || String(err),
-                  durationMs: Date.now() - testStart,
-                });
-              }),
-          );
-          return;
-        }
-        tests.push({
-          name,
-          passed: true,
-          durationMs: Date.now() - testStart,
-        });
-      } catch (err: any) {
-        tests.push({
-          name,
-          passed: false,
-          error: err?.message || String(err),
-          durationMs: Date.now() - testStart,
-        });
-      }
-    },
-    expect: (actual: any) => createExpectation(actual),
-    log: (...args: any[]) => {
-      logs.push(
-        args
-          .map((a) => (typeof a === 'object' ? JSON.stringify(a) : String(a)))
-          .join(' '),
-      );
-    },
-  };
-
-  // Concise shorthand $ points to the exact same object
-  const $ = axiomify;
-
-  // Postman compatibility shim
-  const pm = {
-    test: axiomify.test,
-    expect: axiomify.expect,
-    response: responseObj
-      ? {
-        code: responseObj.status,
-        status: responseObj.statusText,
-        responseTime: responseObj.responseTime,
-        headers: responseObj.headers,
-        json: responseObj.json,
-        text: responseObj.text,
-        to: {
-          have: {
-            status: (code: number) => {
-              if (responseObj.status !== code) {
-                throw new Error(
-                  `expected response code ${responseObj.status} to be ${code}`,
-                );
-              }
-            },
-          },
-        },
-      }
-      : undefined,
-    environment: {
-      get: axiomify.env.get,
-      set: axiomify.env.set,
-      unset: axiomify.env.unset,
-    },
-    variables: {
-      get: axiomify.env.get,
-      set: axiomify.env.set,
-    },
-  };
-
-  // Sandboxed wrapper
-  let scriptError: string | undefined;
-
-  try {
-    // We isolate window, document, localStorage, alert, process by shadowing their names
-    const shadowGlobals = [
-      'window',
-      'document',
-      'localStorage',
-      'sessionStorage',
-      'alert',
-      'confirm',
-      'prompt',
-      'process',
-      'require',
-      'importScripts',
-      'fetch',
-      'XMLHttpRequest',
-    ];
-
-    const shadowArgs = shadowGlobals.join(', ');
-    const shadowValues = shadowGlobals.map(() => undefined);
-
-    const wrappedCode = `
-      "use strict";
-      return (async function(${shadowArgs}) {
-        ${script}
-      }).apply(undefined, arguments[3]);
-    `;
-
-    const runner = new Function('axiomify', '$', 'pm', wrappedCode);
-
-    await runner.call(undefined, axiomify, $, pm, shadowValues);
-    if (pendingPromises.length > 0) {
-      await Promise.all(pendingPromises);
-    }
-  } catch (err: any) {
-    scriptError = err?.message || String(err);
-  }
-
-  const durationMs = Date.now() - startTime;
-  const allTestsPassed = tests.length === 0 || tests.every((t) => t.passed);
-  const success = !scriptError && allTestsPassed;
-
-  return {
-    success,
-    tests,
-    mutatedRequest: requestClone,
-    mutatedEnv,
-    logs,
-    error: scriptError,
-    durationMs,
-  };
-}
-
-/**
- * Execute user-provided script in an isolated context.
- * In browser environments supporting Web Workers, scripts run on a background thread
- * so that synchronous infinite loops can be safely terminated via worker.terminate().
- */
-export async function executeScriptSandbox(
-  script: string,
-  options: SandboxContextOptions,
-): Promise<ScriptExecutionResult> {
-  const timeoutMs = options.timeoutMs ?? 1500;
-
-  if (!script || !script.trim()) {
-    return {
-      success: true,
-      tests: [],
-      mutatedEnv: {},
-      logs: [],
-      durationMs: 0,
-    };
-  }
-
-  // If in browser environment supporting Web Workers, execute off the UI thread
-  // to prevent synchronous execution from blocking the event loop or freezing the tab.
-  if (
-    typeof Worker !== 'undefined' &&
-    typeof Blob !== 'undefined' &&
-    typeof URL !== 'undefined' &&
-    typeof URL.createObjectURL === 'function'
-  ) {
-    return new Promise<ScriptExecutionResult>((resolve) => {
-      let worker: Worker | null = null;
-      let timer: any = null;
-      let blobUrl = '';
-
-      const cleanup = () => {
-        if (timer) clearTimeout(timer);
-        if (worker) {
-          worker.terminate();
-          worker = null;
-        }
-        if (blobUrl) {
-          URL.revokeObjectURL(blobUrl);
-        }
-      };
-
-      const WORKER_SOURCE = `
-(function() {
+const SANDBOX_RUNTIME_JS = `
   function createExpectation(actual, isNot) {
     if (isNot === undefined) isNot = false;
     function fail(message) {
@@ -586,7 +329,7 @@ export async function executeScriptSandbox(
         const hasProp = actual && typeof actual === "object" && prop in actual;
         const match = hasProp && (value === undefined || actual[prop] === value);
         if (isNot ? match : !match) {
-          fail("Expected object " + (isNot ? "not to have property" : "to have property") + " \\"" + prop + "\\"" + (value !== undefined ? " with value " + JSON.stringify(value) : ""));
+          fail("Expected object " + (isNot ? "not to have property" : "to have property") + ' "' + prop + '"' + (value !== undefined ? " with value " + JSON.stringify(value) : ""));
         }
       },
       toThrow() {
@@ -612,11 +355,15 @@ export async function executeScriptSandbox(
       },
     };
 
-    return Object.assign(matchers, {
-      get not() {
+    Object.defineProperty(matchers, "not", {
+      get: function() {
         return createExpectation(actual, !isNot);
       },
+      configurable: true,
+      enumerable: true,
     });
+
+    return matchers;
   }
 
   async function runSandbox(script, options) {
@@ -766,34 +513,20 @@ export async function executeScriptSandbox(
     let scriptError;
 
     try {
-      const shadowGlobals = [
-        "window",
-        "document",
-        "localStorage",
-        "sessionStorage",
-        "alert",
-        "confirm",
-        "prompt",
-        "process",
-        "require",
-        "importScripts",
-        "fetch",
-        "XMLHttpRequest",
-      ];
-
-      const shadowArgs = shadowGlobals.join(", ");
-      const shadowValues = shadowGlobals.map(() => undefined);
-
+      const consoleShim = {
+        log: axiomify.log,
+        info: axiomify.log,
+        warn: axiomify.log,
+        error: axiomify.log,
+      };
       const wrappedCode =
-        '"use strict"; return (async function(' +
-        shadowArgs +
-        ") { " +
+        '"use strict"; return (async function(console) { ' +
         script +
-        " }).apply(undefined, arguments[3]);";
+        ' }).call(undefined, arguments[3]);';
 
       const runner = new Function("axiomify", "$", "pm", wrappedCode);
 
-      await runner.call(undefined, axiomify, $, pm, shadowValues);
+      await runner.call(undefined, axiomify, $, pm, consoleShim);
       if (pendingPromises.length > 0) {
         await Promise.all(pendingPromises);
       }
@@ -815,109 +548,270 @@ export async function executeScriptSandbox(
       durationMs,
     };
   }
-
-  self.onmessage = async function(e) {
-    try {
-      const res = await runSandbox(e.data.script, e.data.options);
-      self.postMessage({ type: "result", result: res });
-    } catch (err) {
-      self.postMessage({ type: "error", error: err?.message || String(err) });
-    }
-  };
-})();
 `;
 
-      try {
-        const blob = new Blob([WORKER_SOURCE], {
-          type: 'application/javascript',
-        });
-        blobUrl = URL.createObjectURL(blob);
-        worker = new Worker(blobUrl);
-
-        timer = setTimeout(() => {
-          cleanup();
-          resolve({
-            success: false,
-            tests: [],
-            mutatedRequest: options.request,
-            mutatedEnv: {},
-            logs: [],
-            error: `Script execution timed out after ${timeoutMs}ms`,
-            durationMs: timeoutMs,
-          });
-        }, timeoutMs);
-
-        worker.onmessage = (e: MessageEvent) => {
-          cleanup();
-          if (e.data?.type === 'result') {
-            resolve(e.data.result);
-          } else {
-            resolve({
-              success: false,
-              tests: [],
-              mutatedRequest: options.request,
-              mutatedEnv: {},
-              logs: [],
-              error: e.data?.error || 'Worker script execution error',
-              durationMs: 0,
-            });
-          }
-        };
-
-        worker.onerror = (err: ErrorEvent) => {
-          cleanup();
-          resolve({
-            success: false,
-            tests: [],
-            mutatedRequest: options.request,
-            mutatedEnv: {},
-            logs: [],
-            error: err.message || 'Worker runtime error',
-            durationMs: 0,
-          });
-        };
-
-        worker.postMessage({ script, options });
-      } catch {
-        cleanup();
-        resolve(executeInProcess(script, options, timeoutMs));
-      }
-    });
-  }
-
-  // Fallback for Node.js / SSR / non-Worker environments
-  return executeInProcess(script, options, timeoutMs);
+function buildFailureResult(
+  options: SandboxContextOptions,
+  error: string,
+  durationMs = 0,
+): ScriptExecutionResult {
+  return {
+    success: false,
+    tests: [],
+    mutatedRequest: options.request,
+    mutatedEnv: {},
+    logs: [],
+    error,
+    durationMs,
+  };
 }
 
-async function executeInProcess(
+function executeInSandboxedIframe(
   script: string,
   options: SandboxContextOptions,
   timeoutMs: number,
 ): Promise<ScriptExecutionResult> {
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    setTimeout(
-      () =>
-        reject(new Error(`Script execution timed out after ${timeoutMs}ms`)),
-      timeoutMs,
-    );
-  });
+  return new Promise<ScriptExecutionResult>((resolve) => {
+    const nonce =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 
+    const iframe = document.createElement('iframe');
+    iframe.setAttribute('sandbox', 'allow-scripts');
+    iframe.setAttribute('aria-hidden', 'true');
+    iframe.style.cssText =
+      'position:fixed;width:0;height:0;border:0;visibility:hidden;pointer-events:none;';
+
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      window.removeEventListener('message', onMessage);
+      iframe.remove();
+    };
+
+    const finish = (result: ScriptExecutionResult) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const onMessage = (event: MessageEvent) => {
+      if (
+        event.source !== iframe.contentWindow ||
+        !event.data ||
+        event.data.nonce !== nonce
+      ) {
+        return;
+      }
+      if (event.data.type === 'ready') {
+        iframe.contentWindow?.postMessage(
+          { nonce, type: 'exec', script, options },
+          '*',
+        );
+      } else if (event.data.type === 'result') {
+        finish(event.data.result);
+      } else if (event.data.type === 'error') {
+        finish(
+          buildFailureResult(
+            options,
+            event.data.error || 'Sandboxed script execution error',
+          ),
+        );
+      }
+    };
+
+    window.addEventListener('message', onMessage);
+
+    timer = setTimeout(() => {
+      finish(
+        buildFailureResult(
+          options,
+          `Script execution timed out after ${timeoutMs}ms`,
+          timeoutMs,
+        ),
+      );
+    }, timeoutMs);
+
+    iframe.srcdoc = [
+      '<!doctype html><html><head>',
+      "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval';\">",
+      '</head><body><script>',
+      '(function() {',
+      '  var postToParent = window.parent.postMessage.bind(window.parent);',
+      `  var expectedNonce = ${JSON.stringify(nonce)};`,
+      SANDBOX_RUNTIME_JS,
+      '  window.addEventListener("message", async function(e) {',
+      '    if (e.source !== window.parent || !e.data || e.data.nonce !== expectedNonce || e.data.type !== "exec") return;',
+      '    try {',
+      '      var res = await runSandbox(e.data.script, e.data.options);',
+      '      postToParent({ nonce: expectedNonce, type: "result", result: res }, "*");',
+      '    } catch (err) {',
+      '      postToParent({ nonce: expectedNonce, type: "error", error: err && err.message ? err.message : String(err) }, "*");',
+      '    }',
+      '  });',
+      '  postToParent({ nonce: expectedNonce, type: "ready" }, "*");',
+      '})();',
+      '</script></body></html>',
+    ].join('\n');
+
+    document.body.appendChild(iframe);
+  });
+}
+
+async function getNodeVm(): Promise<typeof import('node:vm') | null> {
+  if (typeof process === 'undefined' || !process.versions?.node) {
+    return null;
+  }
+  const getter = (process as { getBuiltinModule?: (id: string) => unknown })
+    .getBuiltinModule;
+  if (typeof getter === 'function') {
+    const mod = getter('node:vm');
+    if (mod) return mod as typeof import('node:vm');
+  }
   try {
-    return await Promise.race([
-      runSandboxInternal(script, options),
-      timeoutPromise,
-    ]);
+    const dynamicImport = Function('m', 'return import(m)') as (
+      m: string,
+    ) => Promise<typeof import('node:vm')>;
+    return await dynamicImport('node:vm');
+  } catch {
+    return null;
+  }
+}
+
+async function executeInIsolatedVm(
+  script: string,
+  options: SandboxContextOptions,
+  timeoutMs: number,
+): Promise<ScriptExecutionResult> {
+  const vm = await getNodeVm();
+  if (!vm) {
+    return buildFailureResult(
+      options,
+      'Script sandbox isolation is unavailable in this runtime environment.',
+    );
+  }
+
+  const vmContext = vm.createContext(Object.create(null));
+  const payloadJson = JSON.stringify({
+    script,
+    options: {
+      request: options.request,
+      response: options.response,
+      environment: options.environment,
+    },
+  })
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+
+  const vmCode = `"use strict";
+const __vmTimers = [];
+let __nextVmTimerId = 1;
+globalThis.setTimeout = function(fn, ms) {
+  const id = __nextVmTimerId++;
+  const delay = Number(ms) || 0;
+  __vmTimers.push({
+    id,
+    fn: typeof fn === "function" ? fn : function() {},
+    fireAt: Date.now() + Math.max(0, Math.min(delay, 60000)),
+  });
+  return id;
+};
+globalThis.clearTimeout = function(id) {
+  const idx = __vmTimers.findIndex(function(t) { return t.id === id; });
+  if (idx !== -1) __vmTimers.splice(idx, 1);
+};
+globalThis.__pumpVmTimers = function() {
+  if (__vmTimers.length === 0) return;
+  const now = Date.now();
+  for (let i = __vmTimers.length - 1; i >= 0; i--) {
+    if (__vmTimers[i].fireAt <= now) {
+      const entry = __vmTimers.splice(i, 1)[0];
+      entry.fn();
+    }
+  }
+};
+${SANDBOX_RUNTIME_JS}
+(async function() {
+  const payload = ${payloadJson};
+  const result = await runSandbox(payload.script, payload.options);
+  return JSON.stringify(result);
+})();`;
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let pumpInterval: ReturnType<typeof setInterval> | null = null;
+  try {
+    const vmPromise = vm.runInContext(vmCode, vmContext, {
+      timeout: timeoutMs,
+    }) as Promise<string>;
+    pumpInterval = setInterval(() => {
+      try {
+        vm.runInContext('globalThis.__pumpVmTimers()', vmContext, {
+          timeout: timeoutMs,
+        });
+      } catch {
+        // Execution errors or timeouts during timer pump are handled below
+      }
+    }, 5);
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () =>
+          reject(new Error(`Script execution timed out after ${timeoutMs}ms`)),
+        timeoutMs,
+      );
+    });
+    const resultJson = await Promise.race([vmPromise, timeoutPromise]);
+    return JSON.parse(resultJson) as ScriptExecutionResult;
   } catch (err: any) {
+    return buildFailureResult(options, err?.message || String(err), timeoutMs);
+  } finally {
+    if (pumpInterval) {
+      clearInterval(pumpInterval);
+    }
+    if (timer) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+export async function executeScriptSandbox(
+  script: string,
+  options: SandboxContextOptions,
+): Promise<ScriptExecutionResult> {
+  const timeoutMs = options.timeoutMs ?? 1500;
+
+  if (!script || !script.trim()) {
     return {
-      success: false,
+      success: true,
       tests: [],
       mutatedRequest: options.request,
       mutatedEnv: {},
       logs: [],
-      error: err?.message || String(err),
-      durationMs: timeoutMs,
+      durationMs: 0,
     };
   }
+
+  const isVitestNode =
+    typeof process !== 'undefined' &&
+    Boolean(process.versions?.node) &&
+    Boolean(process.env?.VITEST);
+
+  if (
+    !isVitestNode &&
+    typeof document !== 'undefined' &&
+    typeof window !== 'undefined' &&
+    document.body
+  ) {
+    return executeInSandboxedIframe(script, options, timeoutMs);
+  }
+
+  return executeInIsolatedVm(script, options, timeoutMs);
 }
 
 /**

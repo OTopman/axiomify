@@ -1,6 +1,6 @@
 {
   "name": "@axiomify/jobs",
-  "version": "7.1.0",
+  "version": "7.2.0",
   "description": "Distributed Job Scheduler, Worker, and Saga Coordinator for Axiomify.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -20,10 +20,36 @@
     "test": "vitest run tests --config ../../vitest.config.mts"
   },
   "peerDependencies": {
-    "@axiomify/core": "^7.0.0"
+    "@axiomify/core": "^7.0.0",
+    "@opentelemetry/api": "^1.9.0",
+    "ioredis": "^5.0.0",
+    "redis": "^4.0.0",
+    "pg": "^8.0.0",
+    "mysql2": "^3.0.0",
+    "better-sqlite3": ">=9.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@opentelemetry/api": {
+      "optional": true
+    },
+    "ioredis": {
+      "optional": true
+    },
+    "redis": {
+      "optional": true
+    },
+    "pg": {
+      "optional": true
+    },
+    "mysql2": {
+      "optional": true
+    },
+    "better-sqlite3": {
+      "optional": true
+    }
   },
   "devDependencies": {
-    "@axiomify/core": "^7.1.0",
+    "@axiomify/core": "^7.2.0",
     "tsup": "^8.5.1",
     "typescript": "^6.0.2"
   },

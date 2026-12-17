@@ -7,13 +7,16 @@ import {
   defaultLogger,
 } from './internal';
 import { HookHandlerMap, HookManager } from './lifecycle';
+import { sanitizeRequestId } from './net';
 import { RouteRegistry } from './registry';
 import { makeSerialize } from './serialize';
 import { RequestStateImpl } from './state';
+import { setupTelemetry } from './telemetry';
 import type {
   AppConfigurator,
   AppContext,
   AppModule,
+  AppServices,
   AxiomifyOptions,
   AxiomifyRequest,
   AxiomifyResponse,
@@ -26,12 +29,10 @@ import type {
   SerializerFn,
   SerializerInput,
   WsRouteDefinition,
-  AppServices,
 } from './types';
+import { vaultScope } from './vault-proxy-shim';
 
 export type { AppConfigurator, AppContext, AppModule };
-import { setupTelemetry } from './telemetry';
-import { vaultScope } from './vault-proxy-shim';
 
 function joinRoutePath(prefix: string, path: string): string {
   return (prefix + path).replace(/\/+/g, '/').replace(/\/$/, '') || '/';
@@ -110,6 +111,7 @@ export class Axiomify {
   private _routesLocked = false;
   private _routesLockedReason?: string;
   private _bootstrapped = false;
+  private readonly _allowForceProvide: boolean;
   public readonly routeConflict: 'throw' | 'warn';
   public readonly strictSchema: boolean;
   private _serializer: SerializerFn = ({
@@ -185,6 +187,7 @@ export class Axiomify {
     this._logger = options.logger ?? defaultLogger;
     this.routeConflict = options.routeConflict ?? 'throw';
     this.strictSchema = options.strictSchema ?? false;
+    this._allowForceProvide = options.allowForceProvide ?? false;
     this.hooks = new HookManager(this._logger);
     this.registry = new RouteRegistry(this.hooks, {
       timeout: this._timeout,
@@ -223,14 +226,11 @@ export class Axiomify {
    */
   public enableRequestId(): this {
     this.addHook('onRequest', (req, res) => {
-      const upstream = (req.headers as Record<string, string | undefined>)?.[
-        'x-request-id'
-      ];
-      res.header(
-        'X-Request-Id',
-        upstream ??
-          `${_REQUEST_ID_PID}-${(++_REQUEST_ID_COUNTER).toString(36)}`,
+      const id = sanitizeRequestId(
+        req.headers?.['x-request-id'],
+        () => `${_REQUEST_ID_PID}-${(++_REQUEST_ID_COUNTER).toString(36)}`,
       );
+      res.header('X-Request-Id', id);
     });
     return this;
   }
@@ -258,7 +258,7 @@ export class Axiomify {
    *   - AppConfigurator: (app, context) => void — preferred
    *   - AppModule: named object with register() + optional dependencies[]
    */
-  public use(configurator: AppConfigurator | AppModule): this {
+  public use(configurator: AppConfigurator | AppModule | AppModule[]): this {
     const context: AppContext = {
       provide: (token: any, value: any) => {
         if (this._bootstrapped) {
@@ -301,14 +301,14 @@ export class Axiomify {
       return this;
     }
 
-    if (this._modules.has(configurator.name)) return this;
+    const roots = Array.isArray(configurator) ? configurator : [configurator];
+    if (!Array.isArray(configurator) && this._modules.has(configurator.name)) {
+      return this;
+    }
 
-    // Topological resolution: collect the transitive closure of all modules
-    // that need to be registered before `configurator`, in dependency order,
-    // using Kahn's algorithm. This replaces the old order-assertion stub which
-    // required callers to register modules in the correct order manually and
-    // gave no help when cycles existed.
-    const ordered = this._resolveModuleDeps(configurator);
+    // Topological resolution: collect modules and verify dependency edges
+    // with DFS 3-color cycle detection before executing register().
+    const ordered = this._resolveModuleDeps(roots);
     for (const mod of ordered) {
       if (this._modules.has(mod.name)) continue;
 
@@ -331,27 +331,22 @@ export class Axiomify {
   }
 
   /**
-   * Kahn's algorithm: produce a topologically-ordered list of AppModule
-   * instances (including root) that must be registered, respecting all declared
-   * dependency edges, with full cycle detection.
-   *
-   * Replaces the previous order-assertion stub which:
-   *  - Required callers to register modules in the correct order manually.
-   *  - Gave no useful error when a cycle existed (just "register X before Y").
-   *  - Could not auto-resolve transitive dependencies.
-   *
-   * Now: pass modules in any order — the framework resolves them.
-   * Cycles produce a clear error naming the offending module names.
+   * Produces a topologically-ordered list of AppModule instances using DFS
+   * 3-color cycle detection (0 = unvisited, 1 = visiting, 2 = visited),
+   * respecting all transitive dependency edges.
    */
-  private _resolveModuleDeps(root: AppModule): AppModule[] {
-    // BFS: collect all reachable AppModule objects (we only have objects the
-    // caller passed; already-registered deps are skipped at execution time).
+  private _resolveModuleDeps(roots: AppModule | AppModule[]): AppModule[] {
+    const rootList = Array.isArray(roots) ? roots : [roots];
     const byName = new Map<string, AppModule>();
-    const visit: AppModule[] = [root];
-    while (visit.length) {
-      const mod = visit.shift()!;
-      if (byName.has(mod.name)) continue;
-      byName.set(mod.name, mod);
+    for (const r of rootList) {
+      if (!byName.has(r.name)) {
+        byName.set(r.name, r);
+      }
+    }
+
+    // Validate all declared dependencies exist either in the current batch
+    // or in previously registered modules.
+    for (const mod of byName.values()) {
       for (const dep of mod.dependencies ?? []) {
         if (byName.has(dep) || this._modules.has(dep)) continue;
         throw new Error(
@@ -362,48 +357,41 @@ export class Axiomify {
       }
     }
 
-    // Build in-degree + adjacency map (dep → dependents) over collected nodes.
-    const inDegree = new Map<string, number>();
-    const adj = new Map<string, string[]>();
-    for (const name of byName.keys()) {
-      inDegree.set(name, 0);
-      adj.set(name, []);
-    }
-    for (const [name, mod] of byName) {
-      for (const dep of mod.dependencies ?? []) {
-        if (!byName.has(dep)) continue; // already-registered — skip edge
-        adj.get(dep)!.push(name);
-        inDegree.set(name, (inDegree.get(name) ?? 0) + 1);
-      }
-    }
-
-    // Kahn's: start with zero-in-degree nodes.
-    const ready: string[] = [];
-    for (const [name, deg] of inDegree) {
-      if (deg === 0) ready.push(name);
-    }
-
+    const state = new Map<string, 0 | 1 | 2>(); // 0=unvisited, 1=visiting, 2=visited
+    const stack: string[] = [];
     const ordered: AppModule[] = [];
-    while (ready.length) {
-      const name = ready.shift()!;
-      ordered.push(byName.get(name)!);
-      for (const dep of adj.get(name) ?? []) {
-        const d = (inDegree.get(dep) ?? 1) - 1;
-        inDegree.set(dep, d);
-        if (d === 0) ready.push(dep);
+
+    const visit = (name: string): void => {
+      const current = state.get(name) ?? 0;
+      if (current === 2) return;
+      if (current === 1) {
+        const cycleStart = stack.indexOf(name);
+        const cyclePath = [...stack.slice(cycleStart), name];
+        throw new Error(
+          `[Axiomify] Circular dependency detected among modules: [${cyclePath.join(' -> ')}]. ` +
+            `Break the cycle by extracting shared logic into a dependency-free module.`,
+        );
       }
+
+      const mod = byName.get(name);
+      if (!mod) return; // already registered in prior app.use()
+
+      state.set(name, 1);
+      stack.push(name);
+      for (const dep of mod.dependencies ?? []) {
+        if (byName.has(dep)) {
+          visit(dep);
+        }
+      }
+      stack.pop();
+      state.set(name, 2);
+      ordered.push(mod);
+    };
+
+    for (const name of byName.keys()) {
+      visit(name);
     }
 
-    // If not all nodes processed, a cycle exists.
-    if (ordered.length !== byName.size) {
-      const cycle = [...byName.keys()].filter(
-        (n) => (inDegree.get(n) ?? 0) > 0,
-      );
-      throw new Error(
-        `[Axiomify] Circular dependency detected among modules: [${cycle.join(', ')}]. ` +
-          `Break the cycle by extracting shared logic into a dependency-free module.`,
-      );
-    }
     return ordered;
   }
 
@@ -443,19 +431,19 @@ export class Axiomify {
   }
 
   /**
-   * Locks route registration once an adapter has bound transport routes.
-   * Prevents silent route drift where late-registered routes never get
-   * mounted by adapters that snapshot routes at construction time.
+   * Test-only override to register or replace a DI service after bootstrap.
    *
-   * Authenticated by `ADAPTER_LOCK_TOKEN` from `@axiomify/core/internal`.
-   * User code calling this without the token will throw at runtime —
-   * the previous version was `@internal` by JSDoc only and provided no
-   * runtime guard.
-   *
-   * @internal Adapter-only API. Import the token from core and pass it
-   * ```
+   * Fails closed once the container is bootstrapped in non-test environments
+   * unless `allowForceProvide: true` was explicitly configured on the app.
    */
   public forceProvide(token: any, value: any): void {
+    const isTestEnv =
+      process.env.NODE_ENV === 'test' || process.env.VITEST !== undefined;
+    if (this._bootstrapped && !this._allowForceProvide && !isTestEnv) {
+      throw new AxiomifyError(
+        'AxiomifyError: forceProvide() is disabled after bootstrap in non-test environments unless { allowForceProvide: true } is configured.',
+      );
+    }
     this._services.set(token, value);
   }
 
@@ -686,18 +674,21 @@ export class Axiomify {
         let passed = true;
         await Promise.all(
           Object.entries(checks).map(async ([name, fn]) => {
+            let timer: NodeJS.Timeout | undefined;
             try {
               const result = await Promise.race([
                 fn(),
-                new Promise<boolean>((_, reject) =>
-                  setTimeout(() => reject(new Error('timeout')), 5000),
-                ),
+                new Promise<boolean>((_, reject) => {
+                  timer = setTimeout(() => reject(new Error('timeout')), 5000);
+                }),
               ]);
               results[name] = result;
               if (!result) passed = false;
             } catch {
               results[name] = false;
               passed = false;
+            } finally {
+              if (timer !== undefined) clearTimeout(timer);
             }
           }),
         );

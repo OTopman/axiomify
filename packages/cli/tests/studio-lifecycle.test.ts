@@ -97,17 +97,24 @@ vi.mock('../src/studio/server/ws-server', () => ({
     handleUpgrade = mocks.wsServer.handleUpgrade;
   },
 }));
-vi.mock('../src/studio/server/http-server', () => ({
-  createStudioServer: vi.fn((options: any) => {
-    if (options?.onReady) {
-      options.onReady(
-        options.port ?? 4399,
-        `http://localhost:${options.port ?? 4399}`,
-      );
-    }
-    return mocks.server;
-  }),
-}));
+vi.mock('../src/studio/server/http-server', async () => {
+  const actual = await vi.importActual<
+    typeof import('../src/studio/server/http-server')
+  >('../src/studio/server/http-server');
+  return {
+    isLoopbackHost: actual.isLoopbackHost,
+    isAllowedLocalOrigin: actual.isAllowedLocalOrigin,
+    createStudioServer: vi.fn((options: any) => {
+      if (options?.onReady) {
+        options.onReady(
+          options.port ?? 4399,
+          `http://localhost:${options.port ?? 4399}`,
+        );
+      }
+      return mocks.server;
+    }),
+  };
+});
 vi.mock('../src/studio/sync', () => ({
   StudioSyncEngine: class StudioSyncEngine {
     constructor(

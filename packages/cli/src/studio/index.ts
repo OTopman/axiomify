@@ -37,11 +37,18 @@ import {
   stopWsMetricsInterval,
 } from './api/ws-analytics';
 import { setAppBaseUrl } from './api/ws-tester';
+import { setPlaygroundAllowExec } from './api/playground';
 import { performDiscovery, type StudioDiscoveryResult } from './discovery';
-import { createStudioServer } from './server/http-server';
+import {
+  createStudioServer,
+  isAllowedLocalOrigin,
+  isLoopbackHost,
+} from './server/http-server';
 import { StudioRouter } from './server/router';
+import { handleWsProxyUpgrade } from './server/ws-proxy';
 import { StudioWsServer } from './server/ws-server';
 import { StudioSyncEngine } from './sync';
+import { detectAppBaseUrl } from './utils/detect-app-url';
 
 export interface StudioOptions {
   /** Port to listen on. Default: 4399. */
@@ -50,6 +57,8 @@ export interface StudioOptions {
   open?: boolean;
   /** URL of the separately running API server used by SDK Playground. */
   appUrl?: string;
+  /** Explicitly opt in to executing user-provided SDK Playground snippets. */
+  allowExec?: boolean;
 }
 
 const DEFAULT_PORT = 4399;
@@ -61,6 +70,7 @@ export async function startStudio(
   const port = options.port ?? DEFAULT_PORT;
   const autoOpen = options.open !== false;
   const studioToken = randomBytes(16).toString('hex');
+  setPlaygroundAllowExec(Boolean(options.allowExec));
   if (options.appUrl) setAppBaseUrl(options.appUrl);
 
   // Set environment variables for native OpenTelemetry auto-export to discover Studio
@@ -89,6 +99,19 @@ export async function startStudio(
     instrumentEventRecording(app);
     // Scan module exports for RoomManager instances after app loading
     instrumentWsAnalytics(app, loaded.exports);
+
+    // Auto-detect and configure backend application URL and port
+    const detected = detectAppBaseUrl({
+      app,
+      loadedExports: loaded.exports,
+      userUrl: options.appUrl,
+    });
+    setAppBaseUrl(detected.url);
+    console.log(
+      pc.dim(
+        `  Backend API detected at ${pc.cyan(detected.url)} (port ${detected.port} via ${detected.source})`,
+      ),
+    );
   } catch (err) {
     console.error(pc.red('  ✗ Failed to load app:'));
     console.error('   ', (err as Error).message);
@@ -174,7 +197,7 @@ export async function startStudio(
       token: studioToken,
       onReady: (actualPort, url) => {
         process.env.AXIOMIFY_STUDIO_PORT = String(actualPort);
-        const urlWithToken = `${url}/?token=${studioToken}`;
+        const urlWithToken = `${url}/#token=${studioToken}`;
         console.log();
         console.log(
           `  ${pc.green('✓')} Studio is live at ${pc.cyan(pc.bold(urlWithToken))}`,
@@ -201,22 +224,57 @@ export async function startStudio(
     });
 
     // Handle WebSocket upgrades.
-    server.on('upgrade', (req, socket) => {
-      const parsedUrl = new URL(
-        req.url ?? '/',
-        `http://${req.headers.host ?? 'localhost'}`,
-      );
+    server.on('upgrade', (req, socket, head) => {
+      if (!isLoopbackHost(req.headers.host)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      if (
+        req.headers.origin !== undefined &&
+        !isAllowedLocalOrigin(req.headers.origin)
+      ) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(
+          req.url ?? '/',
+          `http://${req.headers.host ?? 'localhost'}`,
+        );
+      } catch {
+        socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      const authHeader = req.headers['authorization'];
+      const bearerToken = authHeader?.startsWith('Bearer ')
+        ? authHeader.substring(7)
+        : '';
+      const suppliedToken =
+        bearerToken || parsedUrl.searchParams.get('token') || '';
+
       if (
         parsedUrl.pathname === '/__studio/ws' ||
         parsedUrl.pathname === '/__studio/live'
       ) {
-        const tokenParam = parsedUrl.searchParams.get('token');
-        if (tokenParam !== studioToken) {
+        if (suppliedToken !== studioToken) {
           socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
           socket.destroy();
           return;
         }
         wsServer.handleUpgrade(req, socket);
+      } else if (parsedUrl.pathname === '/__studio/api/ws/proxy') {
+        if (suppliedToken !== studioToken) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        handleWsProxyUpgrade(req, socket, head, studioToken);
       } else {
         socket.destroy();
       }

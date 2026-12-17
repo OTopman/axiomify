@@ -14,6 +14,7 @@ export class WebSocketClient {
   private active = false;
   private retries = 0;
   private heartbeatTimer: any = null;
+  private reconnectTimer: any = null;
 
   constructor(
     private url: string,
@@ -30,6 +31,10 @@ export class WebSocketClient {
   disconnect(): void {
     this.active = false;
     this.stopHeartbeat();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (this.ws) {
       this.ws.close();
       this.ws = null;
@@ -44,14 +49,45 @@ export class WebSocketClient {
     }
   }
 
+  private resolveWsImpl(): { Impl: any; isNodeWs: boolean } {
+    const globalWs = (globalThis as any).WebSocket;
+    if (globalWs) {
+      return { Impl: globalWs, isNodeWs: false };
+    }
+    if (typeof require === 'function') {
+      return { Impl: require('ws'), isNodeWs: true };
+    }
+    const modApi = (
+      globalThis as {
+        process?: {
+          getBuiltinModule?: (id: string) => { createRequire?: any };
+        };
+      }
+    ).process?.getBuiltinModule?.('node:module');
+    if (modApi?.createRequire) {
+      const anchor =
+        typeof __filename === 'string'
+          ? __filename
+          : `${process.cwd()}/package.json`;
+      const req = modApi.createRequire(anchor);
+      return { Impl: req('ws'), isNodeWs: true };
+    }
+    throw new Error(
+      'No WebSocket implementation available in this environment.',
+    );
+  }
+
   private establishConnection(): void {
     if (!this.active) return;
 
-    // Use native WebSocket or import ws in Node
-    const WSImpl = (globalThis as any).WebSocket || require('ws');
-
     try {
-      this.ws = new WSImpl(this.url);
+      const { Impl: WSImpl, isNodeWs } = this.resolveWsImpl();
+      const hasHeaders =
+        this.options.headers && Object.keys(this.options.headers).length > 0;
+      this.ws =
+        isNodeWs && hasHeaders
+          ? new WSImpl(this.url, { headers: this.options.headers })
+          : new WSImpl(this.url);
 
       this.ws.onopen = () => {
         this.retries = 0;
@@ -94,7 +130,13 @@ export class WebSocketClient {
     }
 
     const delay = baseDelay * Math.pow(2, this.retries - 1);
-    setTimeout(() => this.establishConnection(), delay);
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+    }
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.establishConnection();
+    }, delay);
   }
 
   private startHeartbeat(): void {

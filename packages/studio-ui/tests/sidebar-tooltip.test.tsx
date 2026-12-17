@@ -26,6 +26,7 @@ beforeAll(() => {
     },
     history: {
       replaceState: () => {},
+      pushState: () => {},
     },
     addEventListener: () => {},
     removeEventListener: () => {},

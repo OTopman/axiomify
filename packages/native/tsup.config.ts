@@ -6,5 +6,5 @@ export default defineConfig({
   dts: true,
   clean: true,
   treeshake: true,
-  external: ['uWebSockets.js'],
+  external: ['@axiomify/core', 'uWebSockets.js'],
 });
