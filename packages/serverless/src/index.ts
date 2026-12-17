@@ -3,7 +3,9 @@ import {
   Axiomify,
   AxiomifyRequest,
   AxiomifyResponse,
+  formatSseFrame,
   HEADER_INJECTION_PATTERN,
+  isValidHeaderName,
   makeSerialize,
   parseCookieHeader,
   RequestStateImpl,
@@ -121,9 +123,12 @@ export class ServerlessAdapter {
     const path = parsedUrl.pathname;
     const url = parsedUrl.pathname + parsedUrl.search;
 
-    // Parse query params
-    const query: Record<string, string | string[]> = {};
+    // Parse query params (null-prototype container + dangerous key skip prevents prototype pollution)
+    const query: Record<string, string | string[]> = Object.create(null);
     for (const [key, val] of parsedUrl.searchParams.entries()) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+        continue;
+      }
       const existing = query[key];
       if (existing !== undefined) {
         if (Array.isArray(existing)) {
@@ -182,8 +187,15 @@ export class ServerlessAdapter {
         }
       } else if (contentType.includes('application/x-www-form-urlencoded')) {
         const params = new URLSearchParams(rawBody.toString('utf8'));
-        const parsed: Record<string, string | string[]> = {};
+        const parsed: Record<string, string | string[]> = Object.create(null);
         for (const [key, val] of params.entries()) {
+          if (
+            key === '__proto__' ||
+            key === 'constructor' ||
+            key === 'prototype'
+          ) {
+            continue;
+          }
           const existing = parsed[key];
           if (existing !== undefined) {
             if (Array.isArray(existing)) {
@@ -244,7 +256,7 @@ export class ServerlessAdapter {
       headers,
       body,
       query,
-      params: {},
+      params: Object.create(null),
       state: new RequestStateImpl(),
       raw: request,
       stream: rawBody ? Readable.from(rawBody) : Readable.from([]),
@@ -287,12 +299,9 @@ export class ServerlessAdapter {
           return this;
         },
         header(key, value) {
-          if (
-            HEADER_INJECTION_PATTERN.test(key) ||
-            HEADER_INJECTION_PATTERN.test(value)
-          ) {
+          if (!isValidHeaderName(key) || HEADER_INJECTION_PATTERN.test(value)) {
             throw new Error(
-              '[@axiomify/serverless] header() rejected CR/LF/NUL in name or value (response splitting prevention)',
+              '[@axiomify/serverless] header() rejected invalid name or CR/LF/NUL value (response splitting prevention)',
             );
           }
           responseHeaders.set(key, value);
@@ -499,18 +508,10 @@ export class ServerlessAdapter {
           }
         },
         sseSend(data, event) {
+          const frame = formatSseFrame(data, event);
           if (!headersSent) res.sseInit?.();
           if (!sseStream || sseClosed) return;
-          const parts: string[] = [];
-          if (event) parts.push('event: ', event, '\n');
-          if (data !== undefined && data !== null) {
-            const serialized =
-              typeof data === 'string' ? data : JSON.stringify(data);
-            for (const line of serialized.split('\n'))
-              parts.push('data: ', line, '\n');
-          }
-          parts.push('\n');
-          sseStream.write(parts.join(''));
+          sseStream.write(frame);
         },
         capabilities: { sse: true, streaming: true },
         get statusCode() {

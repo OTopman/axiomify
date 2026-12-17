@@ -3,7 +3,11 @@ import http from 'node:http';
 import https from 'node:https';
 import type { Duplex } from 'node:stream';
 import { URL } from 'node:url';
-import { isAllowedLocalOrigin, isLoopbackHost } from './http-server';
+import {
+  isAllowedLocalOrigin,
+  isLoopbackHost,
+  timingSafeTokenEqual,
+} from './http-server';
 
 const HEADER_CRLF_PATTERN = /[\r\n\0]/;
 const HOP_BY_HOP_HEADERS = new Set([
@@ -25,10 +29,30 @@ const HOP_BY_HOP_HEADERS = new Set([
 const BLOCKED_METADATA_HOSTS = new Set([
   '169.254.169.254',
   'fd00:ec2::254',
-  '[fd00:ec2::254]',
   'metadata.google.internal',
   'metadata',
 ]);
+
+function isBlockedMetadataHost(rawHostname: string): boolean {
+  let host = rawHostname.trim().toLowerCase();
+  if (host.startsWith('[') && host.endsWith(']')) {
+    host = host.slice(1, -1);
+  }
+  const zoneIdx = host.indexOf('%');
+  if (zoneIdx !== -1) {
+    host = host.slice(0, zoneIdx);
+  }
+  if (BLOCKED_METADATA_HOSTS.has(host)) return true;
+  if (host.startsWith('169.254.')) return true;
+  if (host.startsWith('fe80:')) return true;
+  if (host.startsWith('::ffff:')) {
+    const mapped = host.slice('::ffff:'.length);
+    if (mapped.startsWith('169.254.') || mapped.startsWith('a9fe:')) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Handles incoming WebSocket upgrade requests to the Studio WebSocket proxy.
@@ -74,7 +98,7 @@ export function handleWsProxyUpgrade(
         ? authHeader.substring(7)
         : '';
       const token = bearer || parsedUrl.searchParams.get('token') || '';
-      if (token !== expectedToken) {
+      if (!timingSafeTokenEqual(token, expectedToken)) {
         socket.write(
           'HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\nUnauthorized',
         );
@@ -104,7 +128,7 @@ export function handleWsProxyUpgrade(
       if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') {
         throw new Error('Unsupported protocol');
       }
-      if (BLOCKED_METADATA_HOSTS.has(targetUrl.hostname.toLowerCase())) {
+      if (isBlockedMetadataHost(targetUrl.hostname)) {
         socket.write(
           'HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\nBlocked target host',
         );

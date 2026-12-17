@@ -2,16 +2,25 @@
  * Kotlin Type Emitter.
  * Emits Kotlin data classes with kotlinx.serialization support.
  */
-import type { IRSchema, IRType, IRTypeRef } from '../../../ir/types';
 import { TypeGraph } from '../../../ir/type-graph';
+import type { IRSchema, IRType, IRTypeRef } from '../../../ir/types';
 import { Emitter } from '../../emitter';
+import {
+  assertSafeIdentifier,
+  escapeDocComment,
+  escapeKotlinString,
+  toSafeCamelIdent,
+  toSafeSnakeIdent,
+} from '../../sanitize';
 
 export class KotlinTypeEmitter {
   constructor(
     private schema: IRSchema,
     private graph: TypeGraph,
     private pkgName: string,
-  ) {}
+  ) {
+    assertSafeIdentifier(pkgName, 'pkgName', 'package');
+  }
 
   emitAll(): string {
     const emitter = new Emitter('    ');
@@ -35,16 +44,17 @@ export class KotlinTypeEmitter {
   }
 
   private emitType(emitter: Emitter, type: IRType): void {
+    const typeId = assertSafeIdentifier(type.id, 'type', 'general');
     if (type.description) this.emitDoc(emitter, type.description);
 
     switch (type.kind) {
       case 'object':
         emitter.line(`@Serializable`);
         if (type.fields.length === 0) {
-          emitter.line(`class ${type.id}`);
+          emitter.line(`class ${typeId}`);
           break;
         }
-        emitter.block(`data class ${type.id}(`, `)`, () => {
+        emitter.block(`data class ${typeId}(`, `)`, () => {
           for (let i = 0; i < type.fields.length; i++) {
             const field = type.fields[i];
             if (field.description) this.emitDoc(emitter, field.description);
@@ -55,7 +65,7 @@ export class KotlinTypeEmitter {
 
             // Map serial name if not simple matching identifier
             emitter.line(
-              `@SerialName("${field.name}") val ${this.toCamelCase(field.name)}: ${ktType}${opt}${comma}`,
+              `@SerialName("${escapeKotlinString(field.name)}") val ${this.toCamelCase(field.name)}: ${ktType}${opt}${comma}`,
             );
           }
         });
@@ -63,10 +73,10 @@ export class KotlinTypeEmitter {
 
       case 'enum':
         emitter.line(`@Serializable`);
-        emitter.block(`enum class ${type.id} {`, `}`, () => {
+        emitter.block(`enum class ${typeId} {`, `}`, () => {
           for (const v of type.values) {
             emitter.line(
-              `@SerialName("${v.value}") ${this.toUpperSnakeCase(v.name)},`,
+              `@SerialName("${escapeKotlinString(String(v.value))}") ${this.toUpperSnakeCase(v.name)},`,
             );
           }
         });
@@ -75,14 +85,16 @@ export class KotlinTypeEmitter {
       case 'union':
         // Kotlin representing union: typically a sealed class/interface
         emitter.line(`@Serializable`);
-        emitter.block(`sealed interface ${type.id} {`, `}`, () => {
+        emitter.block(`sealed interface ${typeId} {`, `}`, () => {
           for (let i = 0; i < type.members.length; i++) {
             const member = type.members[i];
-            const name = member.ref ? member.ref : `Value${i}`;
+            const name = member.ref
+              ? assertSafeIdentifier(member.ref, 'type ref', 'general')
+              : `Value${i}`;
             const memberType = this.renderTypeRef(member);
             emitter.line(`@Serializable`);
             emitter.line(
-              `data class ${name}(val value: ${memberType}): ${type.id}`,
+              `data class ${name}(val value: ${memberType}): ${typeId}`,
             );
           }
         });
@@ -90,37 +102,35 @@ export class KotlinTypeEmitter {
 
       case 'intersection':
         emitter.line(
-          `typealias ${type.id} = Map<String, kotlinx.serialization.json.JsonElement>`,
+          `typealias ${typeId} = Map<String, kotlinx.serialization.json.JsonElement>`,
         );
         break;
 
       case 'array':
         emitter.line(
-          `typealias ${type.id} = List<${this.renderTypeRef(type.items)}>`,
+          `typealias ${typeId} = List<${this.renderTypeRef(type.items)}>`,
         );
         break;
 
       case 'scalar':
-        emitter.line(
-          `typealias ${type.id} = ${this.renderScalar(type.scalar)}`,
-        );
+        emitter.line(`typealias ${typeId} = ${this.renderScalar(type.scalar)}`);
         break;
 
       case 'map':
         emitter.line(
-          `typealias ${type.id} = Map<String, ${this.renderTypeRef(type.valueType)}>`,
+          `typealias ${typeId} = Map<String, ${this.renderTypeRef(type.valueType)}>`,
         );
         break;
 
       case 'tuple':
         emitter.line(
-          `typealias ${type.id} = List<kotlinx.serialization.json.JsonElement>`,
+          `typealias ${typeId} = List<kotlinx.serialization.json.JsonElement>`,
         );
         break;
 
       case 'literal':
         emitter.line(
-          `typealias ${type.id} = kotlinx.serialization.json.JsonPrimitive`,
+          `typealias ${typeId} = kotlinx.serialization.json.JsonPrimitive`,
         );
         break;
     }
@@ -128,7 +138,7 @@ export class KotlinTypeEmitter {
 
   private renderTypeRef(ref: IRTypeRef): string {
     let t = 'Any';
-    if (ref.ref) t = ref.ref;
+    if (ref.ref) t = assertSafeIdentifier(ref.ref, 'type ref', 'general');
     else if (ref.inline) {
       if (ref.inline.kind === 'scalar')
         t = this.renderScalar(ref.inline.scalar);
@@ -165,21 +175,19 @@ export class KotlinTypeEmitter {
   }
 
   private toCamelCase(str: string): string {
-    return str
-      .replace(/_([a-z])/g, (_, c) => c.toUpperCase())
-      .replace(/^[A-Z]/, (c) => c.toLowerCase());
+    return toSafeCamelIdent(str);
   }
 
   private toUpperSnakeCase(str: string): string {
-    return str
-      .replace(/([A-Z])/g, '_$1')
+    const key = toSafeSnakeIdent(str)
       .toUpperCase()
-      .replace(/^_/, '');
+      .replace(/[^A-Z0-9_]/g, '_');
+    return /^[0-9]/.test(key) ? `_${key}` : key || 'VALUE';
   }
 
   private emitDoc(emitter: Emitter, text: string): void {
     emitter.line('/**');
-    for (const l of text.split('\n')) emitter.line(` * ${l}`);
+    for (const l of escapeDocComment(text).split('\n')) emitter.line(` * ${l}`);
     emitter.line(' */');
   }
 }

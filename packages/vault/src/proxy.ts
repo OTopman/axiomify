@@ -43,9 +43,9 @@ function getRedactionRegex(): RegExp | null {
   if (_cachedRedactionRegex) return _cachedRedactionRegex;
   if (activePlaintextSecrets.size === 0) return null;
 
-  const escaped = Array.from(activePlaintextSecrets).map((s) =>
-    s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
-  );
+  const escaped = Array.from(activePlaintextSecrets)
+    .sort((a, b) => b.length - a.length)
+    .map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
   _cachedRedactionRegex = new RegExp(escaped.join('|'), 'g');
   return _cachedRedactionRegex;
 }
@@ -171,9 +171,8 @@ export function setupProcessEnvProxy(vault: AxiomifyVault): void {
       }
 
       if (vault.hasSecret(prop)) {
-        // Enforce default policy check or return masked value if requested generically
-        // To allow direct JIT retrieval under target module rules:
-        const callerName = getCallerModuleName();
+        // Enforce policy check or return masked value if requested generically
+        const callerName = resolveProxyCaller(vault);
         if (vault.isAllowed(callerName, prop)) {
           const secret = vault.resolveSecretJIT(prop);
           registerSecretForRedaction(secret);
@@ -187,13 +186,25 @@ export function setupProcessEnvProxy(vault: AxiomifyVault): void {
 
     set(target, prop, value) {
       if (typeof prop === 'string' && vault.hasSecret(prop)) {
+        const callerName = resolveProxyCaller(vault);
+        if (!vault.isAllowed(callerName, prop)) {
+          return false;
+        }
         vault.rotateSecret(prop, String(value));
+        // Keep plaintext out of the raw __originalEnv object so child
+        // processes spawned with inherited env do not receive vault secrets.
+        Reflect.deleteProperty(target, prop);
+        return true;
       }
       return Reflect.set(target, prop, value);
     },
 
     deleteProperty(target, prop) {
       if (typeof prop === 'string' && vault.hasSecret(prop)) {
+        const callerName = resolveProxyCaller(vault);
+        if (!vault.isAllowed(callerName, prop)) {
+          return false;
+        }
         // Use public API instead of reaching into private fields
         vault.removeSecret(prop);
       }
@@ -278,4 +289,10 @@ export function resolveConfidentCallerModuleName(): string {
     }
   }
   return UNKNOWN_CALLER;
+}
+
+function resolveProxyCaller(vault: AxiomifyVault): string {
+  const caller = resolveConfidentCallerModuleName();
+  if (caller !== UNKNOWN_CALLER) return caller;
+  return vault.hasModulePolicy('default') ? 'default' : UNKNOWN_CALLER;
 }

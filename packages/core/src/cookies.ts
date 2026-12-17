@@ -153,6 +153,15 @@ export function serializeCookie(
     out += '; Partitioned';
   }
   if (options.priority) {
+    if (
+      options.priority !== 'low' &&
+      options.priority !== 'medium' &&
+      options.priority !== 'high'
+    ) {
+      throw new Error(
+        `[Axiomify] Invalid cookie priority "${String(options.priority)}". Expected 'low', 'medium', or 'high'.`,
+      );
+    }
     out += `; Priority=${options.priority[0].toUpperCase()}${options.priority.slice(1)}`;
   }
   return out;

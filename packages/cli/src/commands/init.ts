@@ -1,10 +1,15 @@
-import { prompt } from 'enquirer';
+import type Enquirer from 'enquirer';
+import * as enquirerPkg from 'enquirer';
 import { execa } from 'execa';
 import { existsSync } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
 import pc from 'picocolors';
 import pkg from '../../package.json';
+const prompt: typeof Enquirer.prompt =
+  (enquirerPkg as unknown as { prompt?: typeof Enquirer.prompt }).prompt ??
+  (enquirerPkg as unknown as { default: { prompt: typeof Enquirer.prompt } })
+    .default.prompt;
 
 const DEV_COMMAND_BY_PM: Record<InitAnswers['packageManager'], string> = {
   npm: 'npm run dev',
@@ -110,10 +115,10 @@ export async function initProject(
     if (collisions.length > 0) {
       console.error(
         pc.red('❌ Refusing to overwrite existing files:\n') +
-          collisions.map((p) => `   - ${p}`).join('\n') +
-          pc.yellow(
-            "\n\nRe-run with '--force' if you really want to replace them.",
-          ),
+        collisions.map((p) => `   - ${p}`).join('\n') +
+        pc.yellow(
+          "\n\nRe-run with '--force' if you really want to replace them.",
+        ),
       );
       process.exit(1);
     }
@@ -335,8 +340,7 @@ export async function initProject(
   } else {
     console.log(
       pc.yellow(
-        `\n📦 Run "cd ${projectName} && ${
-          answers.packageManager || 'npm'
+        `\n📦 Run "cd ${projectName} && ${answers.packageManager || 'npm'
         } install" to get started.`,
       ),
     );

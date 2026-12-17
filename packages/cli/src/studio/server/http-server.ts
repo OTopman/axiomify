@@ -9,16 +9,17 @@
  * - Default port 4399; falls back to a random available port if busy
  * - CORS headers allow any origin (Studio is a local dev tool)
  */
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { existsSync, promises as fsPromises, readFileSync } from 'node:fs';
 import {
   createServer,
   type IncomingMessage,
   type Server,
   type ServerResponse,
 } from 'node:http';
+import { extname, join, normalize, resolve, sep } from 'node:path';
 import { URL } from 'node:url';
-import { existsSync, promises as fsPromises, readFileSync } from 'node:fs';
-import { join, extname, sep, resolve, normalize } from 'node:path';
-import { StudioRouter, type StudioRouteHandler } from './router';
+import { StudioRouter } from './router';
 
 export interface StudioServerOptions {
   /** Port to listen on. Falls back to random available port if busy. */
@@ -136,6 +137,18 @@ export function isLoopbackHost(hostHeader: string | undefined): boolean {
   );
 }
 
+export function timingSafeTokenEqual(
+  supplied: string,
+  expected: string,
+): boolean {
+  if (typeof supplied !== 'string' || typeof expected !== 'string') {
+    return false;
+  }
+  const a = createHash('sha256').update(supplied, 'utf8').digest();
+  const b = createHash('sha256').update(expected, 'utf8').digest();
+  return timingSafeEqual(a, b);
+}
+
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 
 /**
@@ -175,16 +188,17 @@ export function readBody(
     const chunks: Buffer[] = [];
     let totalBytes = 0;
     let settled = false;
-    req.on('data', (chunk: Buffer) => {
+    req.on('data', (chunk: Buffer | string) => {
       if (settled) return;
-      totalBytes += chunk.length;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
       if (totalBytes > maxBytes) {
         settled = true;
         req.destroy();
         reject(new Error('Request body too large'));
         return;
       }
-      chunks.push(chunk);
+      chunks.push(buf);
     });
     req.on('end', () => {
       if (settled) return;
@@ -251,21 +265,17 @@ export function createStudioServer(options: StudioServerOptions): Server {
 
       // ── CORS preflight ──────────────────────────────────────────────────
       if (method === 'OPTIONS') {
-        const origin = req.headers.origin;
-        const isLocal =
-          origin &&
-          (origin.startsWith('http://localhost:') ||
-            origin.startsWith('http://127.0.0.1:') ||
-            origin === 'http://localhost' ||
-            origin === 'http://127.0.0.1');
-        res.writeHead(204, {
-          'Access-Control-Allow-Origin': isLocal
-            ? origin
-            : 'http://localhost:4399',
+        const allowedOrigin = isAllowedLocalOrigin(req.headers.origin);
+        const headers: Record<string, string> = {
           'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
           'Access-Control-Allow-Headers': 'Content-Type, Authorization',
           'Access-Control-Max-Age': '86400',
-        });
+          Vary: 'Origin',
+        };
+        if (allowedOrigin) {
+          headers['Access-Control-Allow-Origin'] = allowedOrigin;
+        }
+        res.writeHead(204, headers);
         res.end();
         return;
       }
@@ -282,7 +292,7 @@ export function createStudioServer(options: StudioServerOptions): Server {
           const suppliedToken = authHeader?.startsWith('Bearer ')
             ? authHeader.substring(7)
             : '';
-          if (suppliedToken !== options.token) {
+          if (!timingSafeTokenEqual(suppliedToken, options.token)) {
             sendJson(
               res,
               {

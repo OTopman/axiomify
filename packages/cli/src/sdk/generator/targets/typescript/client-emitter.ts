@@ -16,6 +16,7 @@ import {
   escapeSingleQuoted,
   escapeTemplateLiteral,
   toSafeMethodIdent,
+  toSafePascalIdent,
 } from '../../sanitize';
 
 export class TsClientEmitter {
@@ -67,7 +68,13 @@ export class TsClientEmitter {
 
           emitter.line();
           if (params.length > 0) {
-            const paramSignature = `params: { ${params.map((p) => `${p}: string`).join(', ')} }, options?: WebSocketClientOptions`;
+            const paramSignature = `params: { ${params
+              .map((p) =>
+                isValidIdentifier(p)
+                  ? `${p}: string`
+                  : `'${escapeSingleQuoted(p)}': string`,
+              )
+              .join(', ')} }, options?: WebSocketClientOptions`;
             emitter.block(
               `public ${toMethodName(className)}(${paramSignature}): ${clientClassName} {`,
               `}`,
@@ -104,7 +111,7 @@ export class TsClientEmitter {
                   `const wsBase = this.config.baseUrl.replace(/^http/, 'ws');`,
                 );
                 emitter.line(
-                  `return new ${clientClassName}(\`\${wsBase}${channelName}\`, options);`,
+                  `return new ${clientClassName}(\`\${wsBase}${escapeTemplateLiteral(channelName)}\`, options);`,
                 );
               },
             );
@@ -207,11 +214,11 @@ export class TsClientEmitter {
 
         for (const event of events) {
           const eventName = event.name;
+          const safeEventLiteral = escapeSingleQuoted(eventName);
           const payloadType = event.payload
             ? this.renderTypeRef(event.payload)
             : 'any';
-          const capEventName =
-            eventName.charAt(0).toUpperCase() + eventName.slice(1);
+          const capEventName = toSafePascalIdent(eventName);
           const direction = event.direction;
 
           // Inbound or Bidirectional subscription
@@ -221,10 +228,14 @@ export class TsClientEmitter {
               `public on${capEventName}(callback: (payload: ${payloadType}) => void): () => void {`,
               `}`,
               () => {
-                emitter.line(`let list = this.listeners.get('${eventName}');`);
+                emitter.line(
+                  `let list = this.listeners.get('${safeEventLiteral}');`,
+                );
                 emitter.block(`if (!list) {`, `}`, () => {
                   emitter.line(`list = new Set();`);
-                  emitter.line(`this.listeners.set('${eventName}', list);`);
+                  emitter.line(
+                    `this.listeners.set('${safeEventLiteral}', list);`,
+                  );
                 });
                 emitter.line(`list.add(callback);`);
                 emitter.block(`return () => {`, `};`, () => {
@@ -245,7 +256,7 @@ export class TsClientEmitter {
               `}`,
               () => {
                 emitter.block(`this.ws.send(JSON.stringify({`, `}));`, () => {
-                  emitter.line(`event: '${eventName}',`);
+                  emitter.line(`event: '${safeEventLiteral}',`);
                   emitter.line(
                     `data: ${event.payload ? 'payload' : 'undefined'}`,
                   );
@@ -377,7 +388,7 @@ export class TsClientEmitter {
 
   private renderTypeRef(ref: IRTypeRef): string {
     let t = 'any';
-    if (ref.ref) t = `Types.${ref.ref}`;
+    if (ref.ref) t = `Types.${assertSafeIdentifier(ref.ref, 'type ref', 'js')}`;
     else if (ref.inline) {
       if (ref.inline.kind === 'scalar') {
         if (ref.inline.scalar === 'integer' || ref.inline.scalar === 'number')

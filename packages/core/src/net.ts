@@ -7,6 +7,47 @@
 /** Rejects CR, LF, and NUL to prevent HTTP response splitting (CWE-113). */
 export const HEADER_INJECTION_PATTERN = /[\r\n\0]/;
 
+/** RFC 9110 §5.6.2 HTTP header field-name token pattern. */
+export const HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+export function isValidHeaderName(name: string): boolean {
+  return (
+    typeof name === 'string' &&
+    name.length > 0 &&
+    HEADER_NAME_PATTERN.test(name)
+  );
+}
+
+/** Rejects CR/LF/NUL in SSE event field names to prevent SSE frame injection. */
+export function assertSafeSseEventName(event: string): string {
+  if (HEADER_INJECTION_PATTERN.test(event)) {
+    throw new Error(
+      '[@axiomify/core] SSE event name rejected CR/LF/NUL (frame injection prevention).',
+    );
+  }
+  return event;
+}
+
+/**
+ * Formats a single Server-Sent Events (SSE) frame with strict field-framing
+ * and CR/LF/NUL rejection on the `event:` field name.
+ */
+export function formatSseFrame(data: unknown, event?: string): string {
+  const parts: string[] = [];
+  if (event) {
+    assertSafeSseEventName(event);
+    parts.push('event: ', event, '\n');
+  }
+  if (data !== undefined && data !== null) {
+    const serialized = typeof data === 'string' ? data : JSON.stringify(data);
+    for (const line of serialized.split(/\r?\n|\r/)) {
+      parts.push('data: ', line, '\n');
+    }
+  }
+  parts.push('\n');
+  return parts.join('');
+}
+
 // RFC 9110 §5.6.2 token characters (safe in headers, logs, and correlation IDs).
 const REQUEST_ID_PATTERN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const MAX_REQUEST_ID_LENGTH = 128;

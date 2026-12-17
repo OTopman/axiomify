@@ -6,10 +6,14 @@ import type {
   ResponseCapabilities,
   SerializerInput,
 } from '@axiomify/core';
-import { serializeCookie } from '@axiomify/core';
+import {
+  HEADER_INJECTION_PATTERN,
+  formatSseFrame,
+  isValidHeaderName,
+  serializeCookie,
+} from '@axiomify/core';
 import type { HttpResponse as UWSResponse } from 'uWebSockets.js';
 import { ErrorCache, statusLine } from './error-cache';
-import { HEADER_INJECTION_PATTERN } from './headers';
 import type { NativeRequest } from './request';
 
 const NATIVE_CAPABILITIES: ResponseCapabilities = {
@@ -50,8 +54,8 @@ export class NativeResponse implements AxiomifyResponse {
   private readonly _method: HttpMethod;
   private readonly _serialize: (input: SerializerInput) => unknown;
   private readonly _errorCache: ErrorCache;
-  // Plain object beats Map for the small-header common case.
-  private _headers: Record<string, string> = {};
+  // Null-prototype plain object beats Map for small-header lookups and prevents prototype key collisions.
+  private _headers: Record<string, string> = Object.create(null);
   // Set-Cookie lines are kept out of _headers: RFC 6265 forbids folding
   // multiple cookies into one header, so they need their own list. Lazily
   // allocated — most responses set no cookies.
@@ -103,35 +107,39 @@ export class NativeResponse implements AxiomifyResponse {
   }
 
   header(key: string, value: string): this {
-    // Reject CR/LF/NUL in header names and values. uWS's writeHeader does
-    // not validate this and would pass `\r\n` straight through, producing
-    // a response-splitting / header-injection foothold:
+    // Reject invalid header field names (RFC 9110 §5.6.2 token) and CR/LF/NUL
+    // in values. uWS's writeHeader does not validate this and would pass `\r\n`
+    // straight through, producing a response-splitting / header-injection foothold:
     //
     //   res.header('X-Foo', 'bar\r\nSet-Cookie: pwned=1')
     //
     // would split the response and inject an attacker-controlled cookie.
     // Throwing here is correct per RFC 9110 §5.5 — invalid characters MUST
-    // NOT appear in field values.
-    if (
-      HEADER_INJECTION_PATTERN.test(key) ||
-      HEADER_INJECTION_PATTERN.test(value)
-    ) {
+    // NOT appear in field names or values.
+    if (!isValidHeaderName(key) || HEADER_INJECTION_PATTERN.test(value)) {
       throw new Error(
-        `[Axiomify/native] header() rejected CR/LF in name or value ` +
-          `(response splitting prevention). Strip control characters before ` +
+        `[Axiomify/native] header() rejected invalid name or CR/LF/NUL value ` +
+          `(response splitting prevention). Use RFC 9110 header tokens and strip control characters before ` +
           `passing user-controlled data to res.header().`,
       );
     }
+    this._removeHeaderCaseInsensitive(key);
     this._headers[key] = value;
     return this;
   }
 
   getHeader(key: string): string | undefined {
-    return this._headers[key];
+    const direct = this._headers[key];
+    if (direct !== undefined) return direct;
+    const lower = key.toLowerCase();
+    for (const k of Object.keys(this._headers)) {
+      if (k.toLowerCase() === lower) return this._headers[k];
+    }
+    return undefined;
   }
 
   removeHeader(key: string): this {
-    delete this._headers[key];
+    this._removeHeaderCaseInsensitive(key);
     return this;
   }
 
@@ -166,6 +174,14 @@ export class NativeResponse implements AxiomifyResponse {
     );
   }
 
+  private _hasHeaderCaseInsensitive(name: string): boolean {
+    const lower = name.toLowerCase();
+    for (const key of Object.keys(this._headers)) {
+      if (key.toLowerCase() === lower) return true;
+    }
+    return false;
+  }
+
   private _removeHeaderCaseInsensitive(name: string): void {
     const lower = name.toLowerCase();
     for (const key of Object.keys(this._headers)) {
@@ -197,7 +213,9 @@ export class NativeResponse implements AxiomifyResponse {
 
     this.raw.cork(() => {
       this.raw.writeStatus(sl);
-      this.raw.writeHeader('Content-Type', 'application/json');
+      if (!this._hasHeaderCaseInsensitive('content-type')) {
+        this.raw.writeHeader('Content-Type', 'application/json');
+      }
       for (const k in headers) {
         this.raw.writeHeader(k, headers[k]);
       }
@@ -227,7 +245,9 @@ export class NativeResponse implements AxiomifyResponse {
 
     this.raw.cork(() => {
       this.raw.writeStatus(sl);
-      this.raw.writeHeader('Content-Type', contentType);
+      if (!this._hasHeaderCaseInsensitive('content-type')) {
+        this.raw.writeHeader('Content-Type', contentType);
+      }
       for (const k in headers) {
         this.raw.writeHeader(k, headers[k]);
       }
@@ -253,7 +273,9 @@ export class NativeResponse implements AxiomifyResponse {
       this._removeHeaderCaseInsensitive('content-length');
       this.raw.cork(() => {
         this.raw.writeStatus(statusLine(this.statusCode));
-        this.raw.writeHeader('Content-Type', contentType);
+        if (!this._hasHeaderCaseInsensitive('content-type')) {
+          this.raw.writeHeader('Content-Type', contentType);
+        }
         for (const key in this._headers)
           this.raw.writeHeader(key, this._headers[key]);
         this._writeCookies();
@@ -270,7 +292,9 @@ export class NativeResponse implements AxiomifyResponse {
 
     this.raw.cork(() => {
       this.raw.writeStatus(sl);
-      this.raw.writeHeader('Content-Type', contentType);
+      if (!this._hasHeaderCaseInsensitive('content-type')) {
+        this.raw.writeHeader('Content-Type', contentType);
+      }
       // A response cannot have both Content-Length and Transfer-Encoding.
       // Streaming uses chunked framing, so discard a user/plugin-supplied
       // length before serialising headers.
@@ -385,6 +409,10 @@ export class NativeResponse implements AxiomifyResponse {
     const sl = statusLine(this.statusCode);
     const headers = this._headers;
 
+    this._removeHeaderCaseInsensitive('content-type');
+    this._removeHeaderCaseInsensitive('cache-control');
+    this._removeHeaderCaseInsensitive('connection');
+
     this.raw.cork(() => {
       this.raw.writeStatus(sl);
       this.raw.writeHeader('Content-Type', 'text/event-stream');
@@ -435,27 +463,10 @@ export class NativeResponse implements AxiomifyResponse {
 
   sseSend(data: any, event?: string): void {
     if (this.aborted) return;
+    const payload = formatSseFrame(data, event);
     if (!this.headersSent) {
       this.sseInit();
     }
-
-    // Build payload via array.join — repeated `payload += ...` reallocates
-    // a fresh string per concat, which is O(n²) for large multi-line data.
-    const parts: string[] = [];
-    if (event) {
-      parts.push('event: ', event, '\n');
-    }
-    if (data !== undefined && data !== null) {
-      const serialized = typeof data === 'string' ? data : JSON.stringify(data);
-      // SSE field framing: every line of `data` becomes its own `data: ...`
-      // line. `split('\n')` then re-emit is correct per the EventSource spec.
-      const lines = serialized.split('\n');
-      for (const line of lines) {
-        parts.push('data: ', line, '\n');
-      }
-    }
-    parts.push('\n');
-    const payload = parts.join('');
 
     if (
       this._pendingSseBytes + payload.length >

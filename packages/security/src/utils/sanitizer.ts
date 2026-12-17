@@ -99,7 +99,8 @@ function isPlainObject(val: unknown): boolean {
   if (typeof val !== 'object' || val === null) return false;
   const proto = Object.getPrototypeOf(val);
   if (proto === null) return true;
-  return proto.constructor === Object;
+  // Cross-realm safe AND catches `{ __proto__: { x: 1 } }` where `proto` itself is a plain object.
+  return Object.getPrototypeOf(proto) === null || proto.constructor === Object;
 }
 
 export function sanitizeInput(

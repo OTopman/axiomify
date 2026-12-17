@@ -278,4 +278,163 @@ describe('generated TypeScript SDK contract', () => {
     ).emitAll();
     expect(ktClient).toContain('@Path(value = "userId", encoded = false)');
   });
+
+  it('rejects unsafe type identifiers and escapes adversarial literals across type, validator, hook, and WS emitters', async () => {
+    const { TypeGraph } = await import('../../src/sdk/ir/type-graph');
+    const { TsTypeEmitter } =
+      await import('../../src/sdk/generator/targets/typescript/type-emitter');
+    const { TsValidatorEmitter } =
+      await import('../../src/sdk/generator/targets/typescript/validator-emitter');
+    const { TsReactQueryEmitter } =
+      await import('../../src/sdk/generator/targets/typescript/react-query-emitter');
+    const { PythonTypeEmitter } =
+      await import('../../src/sdk/generator/targets/python/type-emitter');
+    const { GoTypeEmitter } =
+      await import('../../src/sdk/generator/targets/go/type-emitter');
+    const { DartTypeEmitter } =
+      await import('../../src/sdk/generator/targets/dart/type-emitter');
+    const { KotlinTypeEmitter } =
+      await import('../../src/sdk/generator/targets/kotlin/type-emitter');
+    const { SwiftTypeEmitter } =
+      await import('../../src/sdk/generator/targets/swift/type-emitter');
+
+    const badTypeSchema: IRSchema = {
+      info: { title: 'Bad', version: '1.0.0' },
+      types: new Map([
+        [
+          'Evil { inject() }',
+          { kind: 'scalar', id: 'Evil { inject() }', scalar: 'string' },
+        ],
+      ]),
+      securitySchemes: new Map(),
+      servers: [],
+      globalSecurity: [],
+      events: [],
+      reactiveContracts: [],
+      endpoints: [],
+    };
+    const badGraph = TypeGraph.fromSchema(badTypeSchema);
+    expect(() => new TsTypeEmitter(badTypeSchema, badGraph).emitAll()).toThrow(
+      /Unsafe type identifier/,
+    );
+    expect(() =>
+      new TsValidatorEmitter(badTypeSchema, badGraph).emitAll(),
+    ).toThrow(/Unsafe type identifier/);
+    expect(() =>
+      new PythonTypeEmitter(badTypeSchema, badGraph).emitAll(),
+    ).toThrow(/Unsafe type identifier/);
+    expect(() =>
+      new GoTypeEmitter(badTypeSchema, badGraph, 'sdk').emitAll(),
+    ).toThrow(/Unsafe type identifier/);
+    expect(() =>
+      new DartTypeEmitter(badTypeSchema, badGraph).emitAll(),
+    ).toThrow(/Unsafe type identifier/);
+    expect(() =>
+      new KotlinTypeEmitter(badTypeSchema, badGraph, 'com.sdk').emitAll(),
+    ).toThrow(/Unsafe type identifier/);
+    expect(() =>
+      new SwiftTypeEmitter(badTypeSchema, badGraph).emitAll(),
+    ).toThrow(/Unsafe type identifier/);
+
+    const advSchema: IRSchema = {
+      info: { title: 'Adversarial', version: '1.0.0' },
+      types: new Map([
+        [
+          'Payload',
+          {
+            kind: 'object',
+            id: 'Payload',
+            description: 'Doc */ exploit() """',
+            fields: [
+              {
+                name: "x'; exploit() $var \\(oops)",
+                required: true,
+                type: {
+                  inline: { kind: 'scalar', id: 'x', scalar: 'string' },
+                },
+              },
+            ],
+          },
+        ],
+        [
+          'Status',
+          {
+            kind: 'enum',
+            id: 'Status',
+            valueType: 'string',
+            values: [{ name: 'BAD', value: 'a" + $x + \\(y) //' }],
+          },
+        ],
+      ]),
+      securitySchemes: new Map(),
+      servers: [],
+      globalSecurity: [],
+      events: [
+        {
+          name: "ping'); exploit();//",
+          channel: '/ws/${injected}',
+          direction: 'bidirectional',
+          description: '',
+          payload: { ref: 'Payload' },
+        },
+      ],
+      reactiveContracts: [],
+      endpoints: [
+        {
+          operationId: 'get"Item; exploit()',
+          method: 'GET',
+          path: '/items',
+          description: '',
+          tags: [],
+          transport: 'rest',
+          parameters: [],
+          pathParams: [],
+          queryParams: [],
+          headerParams: [],
+          responses: {},
+          security: [],
+        },
+      ],
+    };
+
+    const tsOut = await new TypeScriptGenerator(advSchema, {
+      packageName: 'adv-sdk',
+      outputDir: '/tmp/adv-sdk',
+    }).generate();
+    const tsTypes = tsOut.find((f) => f.path === 'types.ts')!.content;
+    const tsClient = tsOut.find((f) => f.path === 'client.ts')!.content;
+    const tsVal = tsOut.find((f) => f.path === 'validators.ts')!.content;
+    const tsHooks = tsOut.find((f) => f.path === 'hooks.ts')!.content;
+
+    expect(tsTypes).toContain('*\\/');
+    expect(tsTypes).toContain("'x\\';");
+    expect(tsTypes).toContain('"a\\" + $x + \\\\(y) //"');
+    expect(tsVal).toContain('z.object({');
+    expect(tsVal).toContain("\\\\(oops)': z.string()");
+    expect(tsClient).toContain('public onPingExploit(');
+    expect(tsClient).toContain("event: 'ping\\'); exploit();//'");
+    expect(tsHooks).toContain('useGet_Item__exploit__(');
+    expect(tsHooks).toContain('"get\\"Item; exploit()"');
+
+    const g = TypeGraph.fromSchema(advSchema);
+    const pyTypes = new PythonTypeEmitter(advSchema, g).emitAll();
+    expect(pyTypes).toContain('\\"\\"\\"');
+
+    const goTypes = new GoTypeEmitter(advSchema, g, 'sdk').emitAll();
+    expect(goTypes).toContain('`json:"');
+
+    const dartTypes = new DartTypeEmitter(advSchema, g).emitAll();
+    expect(dartTypes).toContain('\\$var');
+
+    const ktTypes = new KotlinTypeEmitter(advSchema, g, 'com.sdk').emitAll();
+    expect(ktTypes).toContain('\\$x');
+
+    const swiftTypes = new SwiftTypeEmitter(advSchema, g).emitAll();
+    expect(swiftTypes).toContain('\\\\(y)');
+    expect(swiftTypes).toContain('\\\\(oops)');
+
+    expect(new TsReactQueryEmitter(advSchema).emitAll()).toContain(
+      'this.client.get_Item__exploit__()',
+    );
+  });
 });

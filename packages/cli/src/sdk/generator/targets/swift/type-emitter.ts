@@ -2,9 +2,14 @@
  * Swift Type Emitter.
  * Emits Swift Codable structs with custom CodingKeys mapping.
  */
-import type { IRSchema, IRType, IRTypeRef } from '../../../ir/types';
 import { TypeGraph } from '../../../ir/type-graph';
+import type { IRSchema, IRType, IRTypeRef } from '../../../ir/types';
 import { Emitter } from '../../emitter';
+import {
+  assertSafeIdentifier,
+  escapeSwiftString,
+  toSafeCamelIdent,
+} from '../../sanitize';
 
 export class SwiftTypeEmitter {
   constructor(
@@ -35,11 +40,12 @@ export class SwiftTypeEmitter {
   }
 
   private emitType(emitter: Emitter, type: IRType): void {
+    const typeId = assertSafeIdentifier(type.id, 'type', 'general');
     if (type.description) this.emitDoc(emitter, type.description);
 
     switch (type.kind) {
       case 'object':
-        emitter.block(`public struct ${type.id}: Codable {`, `}`, () => {
+        emitter.block(`public struct ${typeId}: Codable {`, `}`, () => {
           // 1. Declare fields
           for (const field of type.fields) {
             if (field.description) this.emitDoc(emitter, field.description);
@@ -59,7 +65,7 @@ export class SwiftTypeEmitter {
             emitter.block(`enum CodingKeys: String, CodingKey {`, `}`, () => {
               for (const field of type.fields) {
                 emitter.line(
-                  `case ${this.toCamelCase(field.name)} = "${field.name}"`,
+                  `case ${this.toCamelCase(field.name)} = "${escapeSwiftString(field.name)}"`,
                 );
               }
             });
@@ -70,12 +76,14 @@ export class SwiftTypeEmitter {
       case 'enum':
         const rawType = type.valueType === 'number' ? 'Int' : 'String';
         emitter.block(
-          `public enum ${type.id}: ${rawType}, Codable {`,
+          `public enum ${typeId}: ${rawType}, Codable {`,
           `}`,
           () => {
             for (const v of type.values) {
               const val =
-                typeof v.value === 'string' ? `"${v.value}"` : v.value;
+                typeof v.value === 'string'
+                  ? `"${escapeSwiftString(v.value)}"`
+                  : Number(v.value);
               emitter.line(`case ${this.toCamelCase(v.name)} = ${val}`);
             }
           },
@@ -84,10 +92,12 @@ export class SwiftTypeEmitter {
 
       case 'union':
         // Represents union: Swift enum with associated values
-        emitter.block(`public enum ${type.id}: Codable {`, `}`, () => {
+        emitter.block(`public enum ${typeId}: Codable {`, `}`, () => {
           for (let i = 0; i < type.members.length; i++) {
             const member = type.members[i];
-            const name = member.ref ? member.ref : `value${i}`;
+            const name = member.ref
+              ? assertSafeIdentifier(member.ref, 'type ref', 'general')
+              : `value${i}`;
             const memberType = this.renderTypeRef(member);
             emitter.line(`case ${this.toCamelCase(name)}(${memberType})`);
           }
@@ -103,7 +113,9 @@ export class SwiftTypeEmitter {
               );
               for (let i = 0; i < type.members.length; i++) {
                 const member = type.members[i];
-                const name = member.ref ? member.ref : `value${i}`;
+                const name = member.ref
+                  ? assertSafeIdentifier(member.ref, 'type ref', 'general')
+                  : `value${i}`;
                 const memberType = this.renderTypeRef(member);
                 emitter.block(
                   `if let value = try? container.decode(${memberType}.self) {`,
@@ -115,7 +127,7 @@ export class SwiftTypeEmitter {
                 );
               }
               emitter.line(
-                `throw DecodingError.typeMismatch(${type.id}.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "No matching union type"))`,
+                `throw DecodingError.typeMismatch(${typeId}.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "No matching union type"))`,
               );
             },
           );
@@ -129,7 +141,9 @@ export class SwiftTypeEmitter {
               emitter.block(`switch self {`, `}`, () => {
                 for (let i = 0; i < type.members.length; i++) {
                   const member = type.members[i];
-                  const name = member.ref ? member.ref : `value${i}`;
+                  const name = member.ref
+                    ? assertSafeIdentifier(member.ref, 'type ref', 'general')
+                    : `value${i}`;
                   emitter.block(
                     `case .${this.toCamelCase(name)}(let value):`,
                     ``,
@@ -145,34 +159,34 @@ export class SwiftTypeEmitter {
         break;
 
       case 'intersection':
-        emitter.line(`public typealias ${type.id} = [String: AnyCodable]`);
+        emitter.line(`public typealias ${typeId} = [String: AnyCodable]`);
         break;
 
       case 'array':
         emitter.line(
-          `public typealias ${type.id} = [${this.renderTypeRef(type.items)}]`,
+          `public typealias ${typeId} = [${this.renderTypeRef(type.items)}]`,
         );
         break;
 
       case 'scalar':
         emitter.line(
-          `public typealias ${type.id} = ${this.renderScalar(type.scalar)}`,
+          `public typealias ${typeId} = ${this.renderScalar(type.scalar)}`,
         );
         break;
 
       case 'map':
         emitter.line(
-          `public typealias ${type.id} = [String: ${this.renderTypeRef(type.valueType)}]`,
+          `public typealias ${typeId} = [String: ${this.renderTypeRef(type.valueType)}]`,
         );
         break;
 
       case 'tuple':
-        emitter.line(`public typealias ${type.id} = [AnyCodable]`);
+        emitter.line(`public typealias ${typeId} = [AnyCodable]`);
         break;
 
       case 'literal':
         emitter.line(
-          `public typealias ${type.id} = AnyCodable // Literal: ${type.value}`,
+          `public typealias ${typeId} = AnyCodable // Literal: ${String(type.value).replace(/[\r\n]/g, ' ')}`,
         );
         break;
     }
@@ -180,7 +194,7 @@ export class SwiftTypeEmitter {
 
   private renderTypeRef(ref: IRTypeRef): string {
     let t = 'AnyCodable';
-    if (ref.ref) t = ref.ref;
+    if (ref.ref) t = assertSafeIdentifier(ref.ref, 'type ref', 'general');
     else if (ref.inline) {
       if (ref.inline.kind === 'scalar')
         t = this.renderScalar(ref.inline.scalar);
@@ -216,13 +230,12 @@ export class SwiftTypeEmitter {
   }
 
   private toCamelCase(str: string): string {
-    return str
-      .replace(/_([a-z])/g, (_, c) => c.toUpperCase())
-      .replace(/^[A-Z]/, (c) => c.toLowerCase());
+    return toSafeCamelIdent(str);
   }
 
   private emitDoc(emitter: Emitter, text: string): void {
-    for (const l of text.split('\n')) emitter.line(`/// ${l}`);
+    for (const l of text.replace(/\r/g, '').split('\n'))
+      emitter.line(`/// ${l}`);
   }
 
   private emitAnyCodable(emitter: Emitter): void {

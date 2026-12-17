@@ -5,11 +5,18 @@
  */
 import type { IRSchema, IREndpoint, IRTypeRef } from '../../../ir/types';
 import { Emitter } from '../../emitter';
+import {
+  assertSafeIdentifier,
+  escapeDoubleQuoted,
+  escapeSingleQuoted,
+  toSafeMethodIdent,
+} from '../../sanitize';
 
 export class TsReactQueryEmitter {
   constructor(private schema: IRSchema) {}
 
   emitAll(clientClassName: string = 'ApiClient'): string {
+    assertSafeIdentifier(clientClassName, 'clientClassName', 'js');
     const emitter = new Emitter();
 
     emitter.line(
@@ -33,7 +40,7 @@ export class TsReactQueryEmitter {
   }
 
   private emitHook(emitter: Emitter, ep: IREndpoint): void {
-    const operationName = ep.operationId;
+    const operationName = toSafeMethodIdent(ep.operationId);
     const hookName = `use${operationName.charAt(0).toUpperCase()}${operationName.slice(1)}`;
 
     const reqType = this.buildRequestType(ep);
@@ -47,7 +54,7 @@ export class TsReactQueryEmitter {
       const clientCallArg = reqType ? `req` : ``;
 
       emitter.block(
-        `use${operationName.charAt(0).toUpperCase()}${operationName.slice(1)}(options?: UseMutationOptions<${resType}, Error, ${reqType || 'void'}>) {`,
+        `${hookName}(options?: UseMutationOptions<${resType}, Error, ${reqType || 'void'}>) {`,
         `}`,
         () => {
           emitter.block(`return useMutation({`, `});`, () => {
@@ -60,7 +67,7 @@ export class TsReactQueryEmitter {
       );
     } else {
       // Query Hook
-      const queryKeyParts = [`"${operationName}"`];
+      const queryKeyParts = [`"${escapeDoubleQuoted(ep.operationId)}"`];
       if (reqType) {
         queryKeyParts.push(`request`);
       }
@@ -85,7 +92,9 @@ export class TsReactQueryEmitter {
   private buildRequestType(ep: IREndpoint): string | null {
     const props: string[] = [];
     const formatProp = (name: string) =>
-      /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(name) ? name : `'${name}'`;
+      /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(name)
+        ? name
+        : `'${escapeSingleQuoted(name)}'`;
 
     for (const p of ep.pathParams)
       props.push(
@@ -121,7 +130,7 @@ export class TsReactQueryEmitter {
 
   private renderTypeRef(ref: IRTypeRef): string {
     let t = 'any';
-    if (ref.ref) t = `Types.${ref.ref}`;
+    if (ref.ref) t = `Types.${assertSafeIdentifier(ref.ref, 'type ref', 'js')}`;
     else if (ref.inline) {
       if (ref.inline.kind === 'scalar') {
         if (ref.inline.scalar === 'integer' || ref.inline.scalar === 'number')

@@ -1,4 +1,3 @@
-
 export interface AuthProvider {
   /**
    * Called before every request to get the authorization header value
@@ -8,7 +7,7 @@ export interface AuthProvider {
 }
 
 export class StaticTokenProvider implements AuthProvider {
-  constructor(private token: string) { }
+  constructor(private token: string) {}
   getToken(): string {
     return this.token;
   }
@@ -24,7 +23,7 @@ export class OAuth2BearerProvider implements AuthProvider {
     private clientId: string,
     private clientSecret: string,
     private scope?: string,
-  ) { }
+  ) {}
 
   async getToken(): Promise<string | null> {
     if (this.currentToken && Date.now() < this.expiresAt) {

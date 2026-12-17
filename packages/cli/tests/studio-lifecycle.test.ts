@@ -104,6 +104,7 @@ vi.mock('../src/studio/server/http-server', async () => {
   return {
     isLoopbackHost: actual.isLoopbackHost,
     isAllowedLocalOrigin: actual.isAllowedLocalOrigin,
+    timingSafeTokenEqual: actual.timingSafeTokenEqual,
     createStudioServer: vi.fn((options: any) => {
       if (options?.onReady) {
         options.onReady(

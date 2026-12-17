@@ -351,4 +351,59 @@ describe('ServerlessAdapter', () => {
     expect(json.message).toBe('Not Found');
     expect(json.data).toBeNull();
   });
+
+  it('ignores prototype-polluting query/urlencoded keys', async () => {
+    const app = new Axiomify();
+    let seenQuery: Record<string, unknown> | null = null;
+    let seenBody: Record<string, unknown> | null = null;
+    app.route({
+      method: 'POST',
+      path: '/pollute',
+      handler: async (req, res) => {
+        seenQuery = req.query;
+        seenBody = req.body;
+        res.send({ ok: true });
+      },
+    });
+
+    const adapter = new ServerlessAdapter(app);
+    const response = await adapter.handle(
+      new Request('http://localhost/pollute?__proto__=x&constructor=y&safe=1', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: '__proto__=bad&prototype=bad&field=ok',
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(Object.getPrototypeOf(seenQuery)).toBeNull();
+    expect((seenQuery as any).safe).toBe('1');
+    expect('__proto__' in (seenQuery as any)).toBe(false);
+    expect('constructor' in (seenQuery as any)).toBe(false);
+    expect(Object.getPrototypeOf(seenBody)).toBeNull();
+    expect((seenBody as any).field).toBe('ok');
+    expect('__proto__' in (seenBody as any)).toBe(false);
+    expect('prototype' in (seenBody as any)).toBe(false);
+  });
+
+  it('rejects CR/LF/NUL in sseSend() event names in serverless responses', async () => {
+    const app = new Axiomify();
+    app.route({
+      method: 'GET',
+      path: '/sse-bad',
+      handler: async (_req, res) => {
+        expect(() => res.sseSend?.('hi', 'ev\nFAKE')).toThrow(
+          /frame injection/i,
+        );
+        res.send({ guarded: true });
+      },
+    });
+
+    const adapter = new ServerlessAdapter(app);
+    const response = await adapter.handle(
+      new Request('http://localhost/sse-bad', { method: 'GET' }),
+    );
+    expect(response.status).toBe(200);
+    expect((await response.json()).data).toEqual({ guarded: true });
+  });
 });

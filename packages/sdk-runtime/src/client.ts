@@ -222,9 +222,9 @@ function buildSafeRequestUrl(baseUrl: string, reqPath: string): URL {
   const relPath = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
   const fullPath =
     basePath &&
-      basePath !== '/' &&
-      relPath !== basePath &&
-      !relPath.startsWith(`${basePath}/`)
+    basePath !== '/' &&
+    relPath !== basePath &&
+    !relPath.startsWith(`${basePath}/`)
       ? `${basePath}${relPath}`
       : relPath;
   const resolved = new URL(fullPath, base.origin);

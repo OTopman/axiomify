@@ -15,7 +15,7 @@ export class SseClient {
   constructor(
     private url: string,
     private options: SseOptions = {},
-  ) { }
+  ) {}
 
   connect(): void {
     if (this.active) return;

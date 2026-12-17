@@ -100,7 +100,8 @@ export function escapeKotlinString(text: string): string {
 }
 
 export function escapeSwiftString(text: string): string {
-  return escapeDoubleQuoted(text).replace(/\\\(/g, '\\(');
+  // escapeDoubleQuoted escapes `\` -> `\\`, which neutralizes Swift `\(...)` interpolation too.
+  return escapeDoubleQuoted(text);
 }
 
 export function escapeTemplateLiteral(text: string): string {

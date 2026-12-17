@@ -28,6 +28,16 @@ export class SecretPolicyEngine {
   }
 
   /**
+   * Returns true if an explicit rule exists for `moduleName` (own property).
+   */
+  public hasModulePolicy(moduleName: string): boolean {
+    return Object.prototype.hasOwnProperty.call(
+      this.policy.modules,
+      moduleName,
+    );
+  }
+
+  /**
    * Evaluates access permissions for a specific module name and secret key.
    */
   public isAllowed(moduleName: string, secretKey: string): boolean {
@@ -49,8 +59,13 @@ export class SecretPolicyEngine {
       return true;
     }
 
-    // Direct module matching or wildcard matching
-    const rules = this.policy.modules[moduleName] ?? this.policy.modules['*'];
+    // Direct module matching or wildcard matching (own-property check avoids Object.prototype hits)
+    const has = Object.prototype.hasOwnProperty;
+    const rules = has.call(this.policy.modules, moduleName)
+      ? this.policy.modules[moduleName]
+      : has.call(this.policy.modules, '*')
+        ? this.policy.modules['*']
+        : undefined;
     if (!rules) {
       return false;
     }

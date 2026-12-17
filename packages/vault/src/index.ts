@@ -6,9 +6,10 @@ import { decrypt, encrypt, resolveKEK, type EncryptedEnvelope } from './crypto';
 import { SecretPolicyEngine, type VaultPolicy } from './policy';
 import {
   registerSecretForRedaction,
-  unregisterSecretForRedaction,
   setupProcessEnvProxy,
   setupStreamSanitizer,
+  unregisterSecretForRedaction,
+  vaultContext,
   vaultScope,
 } from './proxy';
 
@@ -375,6 +376,13 @@ export class AxiomifyVault {
   }
 
   /**
+   * Checks if an explicit policy rule exists for the given module name.
+   */
+  public hasModulePolicy(moduleName: string): boolean {
+    return this.policyEngine.hasModulePolicy(moduleName);
+  }
+
+  /**
    * Checks if a calling module is allowed to access the specified secret.
    */
   public isAllowed(moduleName: string, key: string): boolean {
@@ -385,8 +393,7 @@ export class AxiomifyVault {
    * Resolves a secret JIT (Just-In-Time) with policy check.
    */
   public resolveSecret(key: string): string {
-    const callerName =
-      (globalThis as any)._axiomifyVaultContext?.getStore() || 'default';
+    const callerName = vaultContext.getStore() || 'default';
     if (!this.isAllowed(callerName, key)) {
       throw new Error(
         `[Axiomify Vault] Access Denied: Module "${callerName}" is not permitted to read secret "${key}".`,
@@ -579,9 +586,9 @@ export class AxiomifyVault {
  * Does NOT support multiline values.
  */
 export function parseEnvFile(filePath: string): Record<string, string> {
-  if (!existsSync(filePath)) return {};
+  if (!existsSync(filePath)) return Object.create(null);
   const content = readFileSync(filePath, 'utf8');
-  const result: Record<string, string> = {};
+  const result: Record<string, string> = Object.create(null);
   const lines = content.split(/\r?\n/);
   for (const line of lines) {
     let trimmed = line.trim();
@@ -619,7 +626,9 @@ export function parseEnvFile(filePath: string): Record<string, string> {
         }
       }
 
-      result[key] = val;
+      if (key !== '__proto__' && key !== 'constructor' && key !== 'prototype') {
+        result[key] = val;
+      }
     }
   }
   return result;

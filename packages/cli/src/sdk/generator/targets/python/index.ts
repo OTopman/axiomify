@@ -3,6 +3,7 @@ import { TypeGraph } from '../../../ir/type-graph';
 import { PythonTypeEmitter } from './type-emitter';
 import { PythonClientEmitter } from './client-emitter';
 import { GeneratorRegistry } from '../../registry';
+import { escapeDoubleQuoted } from '../../sanitize';
 
 export class PythonGenerator extends Generator {
   async generate(): Promise<GeneratedFile[]> {
@@ -28,8 +29,8 @@ export class PythonGenerator extends Generator {
       `from setuptools import setup, find_packages
 
 setup(
-    name="${this.options.packageName}",
-    version="${this.options.version || '1.0.0'}",
+    name="${escapeDoubleQuoted(this.options.packageName)}",
+    version="${escapeDoubleQuoted(this.options.version || '1.0.0')}",
     packages=find_packages(),
     install_requires=[
         "httpx>=0.24.0",

@@ -159,4 +159,41 @@ describe('NativeResponse.header() — header injection prevention', () => {
       'chunked',
     );
   });
+
+  it('rejects non-token header names and manages headers case-insensitively', async () => {
+    const { res, fakeRes } = await makeResponse();
+    expect(() => res.header('X Bad:Name', 'val')).toThrow(
+      /response splitting/i,
+    );
+    expect(() => res.header('', 'val')).toThrow(/response splitting/i);
+
+    res.header('X-Custom-Header', 'first');
+    expect(res.getHeader('x-custom-header')).toBe('first');
+    res.header('x-custom-header', 'second');
+    expect(res.getHeader('X-Custom-Header')).toBe('second');
+    res.removeHeader('X-CUSTOM-HEADER');
+    expect(res.getHeader('x-custom-header')).toBeUndefined();
+
+    res.header('Content-Type', 'application/problem+json');
+    res.send({ error: true });
+    const ctCalls = fakeRes.writeHeader.mock.calls.filter(
+      ([k]: [string]) => k.toLowerCase() === 'content-type',
+    );
+    expect(ctCalls).toHaveLength(1);
+    expect(ctCalls[0][1]).toBe('application/problem+json');
+  });
+
+  it('rejects CR/LF/NUL in sseSend() event name and splits data on CR/CRLF', async () => {
+    const { res, fakeRes } = await makeResponse();
+    fakeRes.write = vi.fn(() => true);
+    expect(() => res.sseSend('hello', 'ping\ndata: injected')).toThrow(
+      /frame injection/i,
+    );
+    expect(fakeRes.writeStatus).not.toHaveBeenCalled();
+
+    res.sseSend('a\r\nb\rc', 'msg');
+    expect(fakeRes.write).toHaveBeenCalledWith(
+      'event: msg\ndata: a\ndata: b\ndata: c\n\n',
+    );
+  });
 });

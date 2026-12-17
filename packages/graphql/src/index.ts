@@ -521,7 +521,7 @@ export function useGraphQL<TContext = Record<string, unknown>>(
       handler: async (_req, res) => {
         res.header(
           'Content-Security-Policy',
-          "default-src 'self'; script-src 'self' 'unsafe-inline' https://unpkg.com; style-src 'self' 'unsafe-inline' https://unpkg.com; img-src 'self' data:; fetch-src 'self';",
+          "default-src 'self'; script-src 'self' 'unsafe-inline' https://unpkg.com; style-src 'self' 'unsafe-inline' https://unpkg.com; img-src 'self' data:; connect-src 'self';",
         );
         res.status(200).sendRaw(buildPlaygroundHtml(gqlPath), 'text/html');
       },

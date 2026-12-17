@@ -27,6 +27,7 @@ import { instrumentEventRecording } from './api/events';
 import { instrumentLogs, setOnLogsUpdated } from './api/logs';
 import { setOnTracesUpdated } from './api/otlp';
 import { setOnPerfUpdated } from './api/perf';
+import { setPlaygroundAllowExec } from './api/playground';
 import { setOnRecorderUpdated } from './api/recorder';
 import { instrumentRequestReplay, setOnReplayUpdated } from './api/replay';
 import { setBaselineDiscovery } from './api/sdk-impact';
@@ -37,12 +38,12 @@ import {
   stopWsMetricsInterval,
 } from './api/ws-analytics';
 import { setAppBaseUrl } from './api/ws-tester';
-import { setPlaygroundAllowExec } from './api/playground';
 import { performDiscovery, type StudioDiscoveryResult } from './discovery';
 import {
   createStudioServer,
   isAllowedLocalOrigin,
   isLoopbackHost,
+  timingSafeTokenEqual,
 } from './server/http-server';
 import { StudioRouter } from './server/router';
 import { handleWsProxyUpgrade } from './server/ws-proxy';
@@ -262,14 +263,14 @@ export async function startStudio(
         parsedUrl.pathname === '/__studio/ws' ||
         parsedUrl.pathname === '/__studio/live'
       ) {
-        if (suppliedToken !== studioToken) {
+        if (!timingSafeTokenEqual(suppliedToken, studioToken)) {
           socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
           socket.destroy();
           return;
         }
         wsServer.handleUpgrade(req, socket);
       } else if (parsedUrl.pathname === '/__studio/api/ws/proxy') {
-        if (suppliedToken !== studioToken) {
+        if (!timingSafeTokenEqual(suppliedToken, studioToken)) {
           socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
           socket.destroy();
           return;

@@ -12,6 +12,9 @@ import type {
 import {
   ADAPTER_LOCK_TOKEN,
   AxiomifyError,
+  formatSseFrame,
+  HEADER_INJECTION_PATTERN,
+  isValidHeaderName,
   makeSerialize,
   parseCookieHeader,
   RequestStateImpl,
@@ -34,7 +37,6 @@ import type { TLSSocket } from 'node:tls';
 
 import { parseBodyBuffer } from './body';
 import { buildErrorCache, ErrorCache } from './error-cache';
-import { HEADER_INJECTION_PATTERN } from './headers';
 import { fastParseQuery } from './query';
 
 // ---------------------------------------------------------------------------
@@ -293,7 +295,7 @@ export class Http2Response implements AxiomifyResponse {
   private readonly _req: Http2Request;
   private readonly _method: HttpMethod;
   private readonly _serialize: (input: SerializerInput) => unknown;
-  private _headers: Record<string, string> = {};
+  private _headers: Record<string, string> = Object.create(null);
   // Set-Cookie kept out of _headers — RFC 6265 forbids folding multiple
   // cookies into one line; emitted as a string[] header value at write time.
   private _cookies: string[] | null = null;
@@ -333,16 +335,12 @@ export class Http2Response implements AxiomifyResponse {
   }
 
   header(key: string, value: string): this {
-    // Reject CR/LF/NUL — response-splitting prevention, identical policy to
-    // NativeResponse.header(). node:http2 validates too, but throwing the
-    // same adapter-level error keeps behavior uniform across adapters.
-    if (
-      HEADER_INJECTION_PATTERN.test(key) ||
-      HEADER_INJECTION_PATTERN.test(value)
-    ) {
+    // Reject invalid header field names (RFC 9110 §5.6.2 token) and CR/LF/NUL
+    // in values — identical policy to NativeResponse.header().
+    if (!isValidHeaderName(key) || HEADER_INJECTION_PATTERN.test(value)) {
       throw new Error(
-        `[Axiomify/native] header() rejected CR/LF in name or value ` +
-          `(response splitting prevention). Strip control characters before ` +
+        `[Axiomify/native] header() rejected invalid name or CR/LF/NUL value ` +
+          `(response splitting prevention). Use RFC 9110 header tokens and strip control characters before ` +
           `passing user-controlled data to res.header().`,
       );
     }
@@ -352,16 +350,16 @@ export class Http2Response implements AxiomifyResponse {
       // unnecessary on the h1 fallback; drop silently for portability.
       return this;
     }
-    this._headers[key] = value;
+    this._headers[lower] = value;
     return this;
   }
 
   getHeader(key: string): string | undefined {
-    return this._headers[key];
+    return this._headers[key.toLowerCase()];
   }
 
   removeHeader(key: string): this {
-    delete this._headers[key];
+    delete this._headers[key.toLowerCase()];
     return this;
   }
 
@@ -464,6 +462,17 @@ export class Http2Response implements AxiomifyResponse {
     }
     this.headersSent = true;
     this._onHeadersSent?.();
+
+    if (this._method === 'HEAD' || NULL_BODY_STATUSES.has(this.statusCode)) {
+      delete this._headers['content-length'];
+      this._writeHead(
+        NULL_BODY_STATUSES.has(this.statusCode) ? undefined : contentType,
+      );
+      this.raw.end();
+      readable.destroy();
+      return;
+    }
+
     this.isStreaming = true;
 
     this._writeHead(contentType);
@@ -564,24 +573,10 @@ export class Http2Response implements AxiomifyResponse {
 
   sseSend(data: unknown, event?: string): void {
     if (this.aborted) return;
+    const payload = formatSseFrame(data, event);
     if (!this.headersSent) {
       this.sseInit();
     }
-
-    // Identical framing to NativeResponse.sseSend.
-    const parts: string[] = [];
-    if (event) {
-      parts.push('event: ', event, '\n');
-    }
-    if (data !== undefined && data !== null) {
-      const serialized = typeof data === 'string' ? data : JSON.stringify(data);
-      const lines = serialized.split('\n');
-      for (const line of lines) {
-        parts.push('data: ', line, '\n');
-      }
-    }
-    parts.push('\n');
-    const payload = parts.join('');
 
     if (
       this._pendingSseBytes + payload.length >

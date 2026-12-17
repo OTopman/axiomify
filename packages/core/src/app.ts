@@ -55,11 +55,15 @@ function mergePlugins(
  */
 function buildPrefixMatcher(prefix: string): RegExp {
   if (prefix === '/' || prefix === '') return /^\//;
-  const pattern = prefix
-    .split('/')
-    .map((segment) => {
+  const segments = prefix.split('/');
+  const pattern = segments
+    .map((segment, index) => {
       if (segment === '') return '';
-      if (segment === '*') return '.*';
+      if (segment === '*') {
+        // Only a terminal wildcard should use a catch-all; intermediate wildcards
+        // match a single non-slash segment to avoid super-linear .*.* backtracking.
+        return index === segments.length - 1 ? '.*' : '[^/]+';
+      }
       if (segment.startsWith(':')) return '[^/]+';
       return segment.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     })
