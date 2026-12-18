@@ -190,4 +190,52 @@ describe('useHelmet — HSTS object config and removePoweredBy:false', () => {
     ).mock.calls.map((c: any[]) => c[0]);
     expect(removedHeaders).not.toContain('X-Powered-By');
   });
+
+  it('strips Server and X-Powered-By headers set after onRequest before commit', async () => {
+    const app = new Axiomify();
+    useHelmet(app);
+    const headers: Record<string, string> = {};
+    const res: any = {
+      status: vi.fn().mockReturnThis(),
+      header: vi.fn((k: string, v: string) => {
+        headers[k.toLowerCase()] = v;
+        return res;
+      }),
+      getHeader: vi.fn((k: string) => headers[k.toLowerCase()]),
+      removeHeader: vi.fn((k: string) => {
+        delete headers[k.toLowerCase()];
+        return res;
+      }),
+      send: vi.fn(),
+      sendRaw: vi.fn(),
+      stream: vi.fn(),
+      sseInit: vi.fn(),
+      headersSent: false,
+      statusCode: 200,
+      raw: {},
+      capabilities: { sse: false, streaming: false },
+    };
+    const req: any = {
+      id: 'r',
+      method: 'GET',
+      url: '/',
+      path: '/',
+      ip: '127.0.0.1',
+      headers: {},
+      query: {},
+      params: {},
+      state: {},
+      raw: {},
+      stream: null,
+    };
+
+    for (const h of (app as any).hooks.hooks.onRequest) await h(req, res);
+    // Simulate a route handler adding Server / X-Powered-By after onRequest.
+    res.header('Server', 'CustomBackend');
+    res.header('X-Powered-By', 'Express');
+    res.send({ ok: true });
+
+    expect(headers['server']).toBeUndefined();
+    expect(headers['x-powered-by']).toBeUndefined();
+  });
 });

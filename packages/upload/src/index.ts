@@ -290,7 +290,7 @@ export function useUpload(
       });
 
       if (!mutableReq.body) mutableReq.body = Object.create(null);
-      mutableReq.files = {};
+      mutableReq.files = Object.create(null);
 
       return new Promise<void>((resolve, reject) => {
         let settled = false;
@@ -337,7 +337,11 @@ export function useUpload(
           const writeTask = (async () => {
             let savePath = '';
             try {
-              const config = fileSchema[fieldname];
+              const config =
+                !FORBIDDEN_FIELD_KEYS.has(fieldname) &&
+                Object.prototype.hasOwnProperty.call(fileSchema, fieldname)
+                  ? fileSchema[fieldname]
+                  : undefined;
               if (!config || !mimeMatches(info.mimeType, config.accept)) {
                 file.resume();
                 throw new Error(

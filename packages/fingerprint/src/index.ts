@@ -5,6 +5,7 @@ import type {
 } from '@axiomify/core';
 import {
   parseCookieHeader,
+  resolveClientIp,
   serializeCookie,
   signCookieValue,
   unsignCookieValue,
@@ -72,13 +73,20 @@ export interface FingerprintOptions {
   trustProxyHeaders?: boolean;
 
   /**
+   * Optional allowlist predicate passed to `@axiomify/core`'s `resolveClientIp()`
+   * when `trustProxyHeaders` is `true`. Prevents spoofing of `X-Forwarded-For` /
+   * `X-Real-IP` when direct connections bypass the edge proxy.
+   */
+  isTrustedProxy?: (ip: string) => boolean;
+
+  /**
    * Enables native device deduplication by locking an HMAC-signed UUID in an
    * `HttpOnly` cookie. Accepts a boolean or a custom configuration object.
    * @default true
    */
   statefulCookie?:
-    | boolean
-    | { name?: string; maxAge?: number; secret?: string; secure?: boolean };
+  | boolean
+  | { name?: string; maxAge?: number; secret?: string; secure?: boolean };
 
   /**
    * Secret key used to HMAC-sign the stateful fingerprint cookie (`ax_fp_id`).
@@ -155,8 +163,20 @@ function computeConfidence(data: FingerprintData): number {
 function getTrustedIp(
   req: AxiomifyRequest,
   trustProxyHeaders: boolean,
+  isTrustedProxy?: (ip: string) => boolean,
 ): string {
-  if (!trustProxyHeaders) return normalizeIp(req.ip || '127.0.0.1');
+  const directIp = req.ip || '127.0.0.1';
+  if (!trustProxyHeaders) return normalizeIp(directIp);
+
+  if (isTrustedProxy) {
+    if (!isTrustedProxy(directIp)) return normalizeIp(directIp);
+    const xff = req.headers['x-forwarded-for'];
+    if (xff) {
+      return normalizeIp(resolveClientIp(directIp, xff, isTrustedProxy));
+    }
+    const realIp = normalizeHeader(req.headers['x-real-ip']);
+    return normalizeIp(realIp || directIp);
+  }
 
   const forwardedFor = normalizeHeader(req.headers['x-forwarded-for']);
   if (forwardedFor) {
@@ -169,11 +189,11 @@ function getTrustedIp(
       .map((p) => p.trim())
       .filter(Boolean);
     const rightMost = parts[parts.length - 1];
-    return normalizeIp(rightMost || req.ip || '127.0.0.1');
+    return normalizeIp(rightMost || directIp);
   }
 
   const realIp = normalizeHeader(req.headers['x-real-ip']);
-  return normalizeIp(realIp || req.ip || '127.0.0.1');
+  return normalizeIp(realIp || directIp);
 }
 
 function stableSortObject(
@@ -198,6 +218,7 @@ export function useFingerprint(
     includePath = false,
     additionalHeaders = [],
     trustProxyHeaders = false,
+    isTrustedProxy,
     statefulCookie = true,
     cookieSecret,
   } = options;
@@ -218,7 +239,7 @@ export function useFingerprint(
   ) {
     console.warn(
       '[@axiomify/fingerprint] No cookieSecret provided; using an ephemeral process secret. ' +
-        'Fingerprint cookies will not survive server restarts.',
+      'Fingerprint cookies will not survive server restarts.',
     );
   }
   const hmacSecret = secretOption || randomBytes(32).toString('hex');
@@ -251,14 +272,14 @@ export function useFingerprint(
       if (!serverId && res) {
         serverId = randomUUID();
         const signed = signCookieValue(serverId, hmacSecret);
-        const forwardedProto = normalizeHeader(
-          req.headers['x-forwarded-proto'],
-        );
+        const forwardedProto = trustProxyHeaders
+          ? normalizeHeader(req.headers['x-forwarded-proto'])
+          : undefined;
         const isHttps =
           forwardedProto === 'https' || process.env.NODE_ENV === 'production';
         const secure =
           typeof statefulCookie === 'object' &&
-          statefulCookie.secure !== undefined
+            statefulCookie.secure !== undefined
             ? statefulCookie.secure
             : isHttps;
         const cookieOpts = {
@@ -281,7 +302,9 @@ export function useFingerprint(
 
     const data: FingerprintData = {
       version: 'fp-v4',
-      ip: includeIp ? getTrustedIp(req, trustProxyHeaders) : 'ip-omitted',
+      ip: includeIp
+        ? getTrustedIp(req, trustProxyHeaders, isTrustedProxy)
+        : 'ip-omitted',
       ...(serverId && { serverId }),
     };
 

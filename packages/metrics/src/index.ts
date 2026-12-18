@@ -3,7 +3,7 @@ import type {
   AxiomifyRequest,
   AxiomifyResponse,
 } from '@axiomify/core';
-import { timingSafeEqual } from 'crypto';
+import { createHash, timingSafeEqual } from 'crypto';
 
 export interface MetricsOptions {
   path?: string;
@@ -143,9 +143,8 @@ function escapeLabelValue(value: string): string {
 const UNMATCHED_ROUTE_LABEL = '__unmatched__';
 const tokenMatches = (supplied: string | undefined, expected: string) => {
   if (typeof supplied !== 'string') return false;
-  const a = Buffer.from(supplied);
-  const b = Buffer.from(expected);
-  if (a.length !== b.length) return false;
+  const a = createHash('sha256').update(supplied, 'utf8').digest();
+  const b = createHash('sha256').update(expected, 'utf8').digest();
   return timingSafeEqual(a, b);
 };
 

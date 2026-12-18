@@ -911,9 +911,11 @@ export class Http2Adapter {
                   ? anyErr.status
                   : 500;
             const errMsg =
-              typeof anyErr.message === 'string'
-                ? anyErr.message
-                : 'Internal Server Error';
+              process.env.NODE_ENV === 'production' && errStatus >= 500
+                ? 'Internal Server Error'
+                : typeof anyErr.message === 'string'
+                  ? anyErr.message
+                  : 'Internal Server Error';
             axRes.status(errStatus).send(null, errMsg);
           } catch {
             this._writeCachedError(res, this._errorCache.cached500, 500);

@@ -627,9 +627,11 @@ export class NativeAdapter {
                     ? anyErr.status
                     : 500;
               const errMsg =
-                typeof anyErr.message === 'string'
-                  ? anyErr.message
-                  : 'Internal Server Error';
+                process.env.NODE_ENV === 'production' && errStatus >= 500
+                  ? 'Internal Server Error'
+                  : typeof anyErr.message === 'string'
+                    ? anyErr.message
+                    : 'Internal Server Error';
               axiomifyRes.status(errStatus).send(null, errMsg);
             } catch {
               // axiomifyRes.send() itself threw (e.g. already aborted between the
@@ -850,14 +852,15 @@ export class NativeAdapter {
           })().catch((err: unknown) => {
             if (!aborted && !axiomifyRes.headersSent) {
               const e = err as Record<string, unknown>;
-              axiomifyRes
-                .status(typeof e.statusCode === 'number' ? e.statusCode : 500)
-                .send(
-                  null,
-                  typeof e.message === 'string'
+              const errStatus =
+                typeof e.statusCode === 'number' ? e.statusCode : 500;
+              const errMsg =
+                process.env.NODE_ENV === 'production' && errStatus >= 500
+                  ? 'Internal Server Error'
+                  : typeof e.message === 'string'
                     ? e.message
-                    : 'Internal Server Error',
-                );
+                    : 'Internal Server Error';
+              axiomifyRes.status(errStatus).send(null, errMsg);
             }
           });
         },

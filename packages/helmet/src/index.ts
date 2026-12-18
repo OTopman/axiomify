@@ -119,6 +119,32 @@ export function useHelmet(app: Axiomify, options: HelmetOptions = {}): void {
       ? Array.from(new Set([...removeHeaders, 'X-Powered-By']))
       : removeHeaders;
 
-    headersToRemove.forEach((header) => res.removeHeader(header));
+    const stripHeaders = () => {
+      for (let i = 0; i < headersToRemove.length; i++) {
+        res.removeHeader(headersToRemove[i]);
+      }
+    };
+
+    stripHeaders();
+
+    // Ensure headers added later by route handlers or downstream middleware
+    // are also stripped immediately before the adapter commits the response.
+    for (const method of ['send', 'sendRaw', 'stream', 'sseInit'] as const) {
+      const original = res[method];
+      if (typeof original !== 'function') continue;
+      Object.defineProperty(res, method, {
+        configurable: true,
+        value: function helmetStrippedMethod(
+          this: AxiomifyResponse,
+          ...args: unknown[]
+        ) {
+          stripHeaders();
+          return (original as (...values: unknown[]) => unknown).apply(
+            this,
+            args,
+          );
+        },
+      });
+    }
   });
 }
