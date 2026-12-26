@@ -7,6 +7,13 @@ const root = process.cwd();
 const tscBin = resolve(root, 'node_modules', '.bin', 'tsc');
 const packagesDir = resolve(root, 'packages');
 
+if (!existsSync(join(packagesDir, 'core', 'dist', 'index.d.ts'))) {
+  console.error(
+    'Workspace declaration files are missing (packages/core/dist/index.d.ts). Run "npm run build" before "npm run typecheck".',
+  );
+  process.exit(1);
+}
+
 const pkgDirs = readdirSync(packagesDir, { withFileTypes: true })
   .filter((d) => d.isDirectory())
   .map((d) => d.name)

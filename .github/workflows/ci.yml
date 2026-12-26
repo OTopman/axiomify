@@ -41,11 +41,11 @@ jobs:
       - name: Lint, format, docs, and package policy
         run: npm run check
 
+      - name: Build Packages
+        run: npm run build
+
       - name: Typecheck
         run: npm run typecheck
-
-      - name: Typecheck & Build
-        run: npm run build
 
       - name: Enforce published CLI size budget
         run: npm run check:package-size
