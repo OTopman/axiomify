@@ -1,0 +1,30 @@
+{
+  "name": "axiomify-benchmark-compare",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Isolated cross-framework benchmark harness (not part of workspace packages)",
+  "dependencies": {
+    "@fastify/helmet": "^13.0.2",
+    "@hapi/hapi": "^21.4.10",
+    "@hono/node-server": "^1.13.8",
+    "@koa/router": "^13.0.1",
+    "@nestjs/common": "^11.0.0",
+    "@nestjs/core": "^11.0.0",
+    "@nestjs/platform-express": "^11.0.0",
+    "@nestjs/platform-fastify": "^11.0.0",
+    "ajv-formats": "^3.0.1",
+    "class-transformer": "^0.5.1",
+    "class-validator": "^0.14.1",
+    "express": "^5.1.0",
+    "fastify": "^5.2.2",
+    "helmet": "^8.1.0",
+    "hono": "^4.7.5",
+    "hyper-express": "^6.17.4",
+    "joi": "^17.13.3",
+    "koa": "^2.16.1",
+    "polka": "^0.5.2",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2",
+    "zod": "^4.0.0"
+  }
+}

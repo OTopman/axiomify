@@ -377,4 +377,33 @@ describe('group-scoped hooks (encapsulation)', () => {
       );
     });
   });
+
+  it('registers group WebSocket routes into group hook scopes', async () => {
+    const app = new Axiomify();
+    const wsHook = vi.fn();
+    app.group('/realtime', (g) => {
+      g.addHook('onPreHandler', wsHook);
+      g.ws({
+        path: '/chat',
+        message: () => {},
+      });
+    });
+
+    const wsRoute = app.registeredWsRoutes.find(
+      (r) => r.path === '/realtime/chat',
+    );
+    expect(wsRoute).toBeDefined();
+
+    // Simulate WS upgrade firing onPreHandler with the registered WS route definition
+    await app.hooks.run(
+      'onPreHandler',
+      makeReq({ path: '/realtime/chat' }),
+      makeRes(),
+      {
+        route: wsRoute as any,
+        params: {},
+      },
+    );
+    expect(wsHook).toHaveBeenCalledTimes(1);
+  });
 });

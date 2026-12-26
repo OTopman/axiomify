@@ -1,10 +1,10 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { useSecurity } from '../src';
-import { sanitizeInput, normalizeHpp } from '../src/utils/sanitizer';
 import {
   detectNoSqlInjection,
   isSuspiciousUserAgent,
 } from '../src/utils/detector';
+import { normalizeHpp, sanitizeInput } from '../src/utils/sanitizer';
 
 describe('Security Package', () => {
   const makeRes = () => ({
@@ -176,7 +176,7 @@ describe('Security Package', () => {
     };
     const res3 = makeRes();
     // Since cycle will exceed max depth, it will return false instead of blowing up the stack
-    await expect(hook(reqCyclic, res3)).resolves.not.toThrow();
+    expect(() => hook(reqCyclic, res3)).not.toThrow();
     expect(res3.status).not.toHaveBeenCalledWith(403);
   });
 });
@@ -264,15 +264,26 @@ describe('Security Utils Extra Coverage', () => {
     expect(curr).toBeUndefined();
   });
 
-  it('should detect NoSQL injection with custom patterns', () => {
+  it('should detect NoSQL injection with custom patterns, arrays, null-proto objects, and primitives', () => {
     expect(detectNoSqlInjection({ key: 'test' }, [/\btest\b/])).toBe(true);
     expect(detectNoSqlInjection('hello', [/\bworld\b/])).toBe(false);
+    expect(detectNoSqlInjection(['safe', { $ne: 1 }])).toBe(true);
+    expect(detectNoSqlInjection(['safe', 123, null, true])).toBe(false);
+    const nullProto = Object.create(null);
+    nullProto['$where'] = '1==1';
+    expect(detectNoSqlInjection(nullProto)).toBe(true);
+    const proto = { $gt: 0 };
+    const withInherited = Object.create(proto);
+    withInherited.safe = 'ok';
+    expect(detectNoSqlInjection(withInherited)).toBe(false);
   });
 
   it('should detect suspicious user agents with default and custom patterns', () => {
     expect(isSuspiciousUserAgent(undefined)).toBe(false);
     expect(isSuspiciousUserAgent('normal-browser')).toBe(false);
+    expect(isSuspiciousUserAgent('sqlmap/1.8')).toBe(true);
     expect(isSuspiciousUserAgent('my-scanner', [/\bscanner\b/])).toBe(true);
+    expect(isSuspiciousUserAgent('benign-agent', [/\bscanner\b/])).toBe(false);
   });
 
   it('should handle normalizeHpp edge cases', () => {

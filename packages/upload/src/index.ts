@@ -2,14 +2,30 @@ import type {
   Axiomify,
   AxiomifyRequest,
   AxiomifyResponse,
+  StoredFileRef,
   UploadedFile,
+  UploadStorage,
 } from '@axiomify/core';
 import Busboy from 'busboy';
-import { createWriteStream } from 'fs';
-import { mkdir, open, unlink } from 'fs/promises';
+import { open, unlink } from 'fs/promises';
 import { randomUUID } from 'node:crypto';
 import path from 'path';
-import { pipeline } from 'stream/promises';
+import { Transform } from 'stream';
+import {
+  DiskUploadStorage,
+  MemoryUploadStorage,
+  StreamUploadStorage,
+  type StreamUploadStorageHandlers,
+} from './storage';
+
+export {
+  DiskUploadStorage,
+  MemoryUploadStorage,
+  StreamUploadStorage,
+  type StoredFileRef,
+  type StreamUploadStorageHandlers,
+  type UploadStorage,
+};
 
 declare module '@axiomify/core' {
   interface AxiomifyRequest<Body, Query, Params> {
@@ -27,14 +43,6 @@ function sanitizeFilename(name: string): string {
   const leaf = path.basename(name).replace(/\\/g, '_');
   const cleaned = leaf.replace(/^\.+/, '').replace(/\0/g, '').trim();
   return cleaned || `upload-${Date.now()}`;
-}
-
-/**
- * Creates the upload directory if it does not exist.
- * Uses `mkdir({ recursive: true })` atomically — no TOCTOU race.
- */
-async function ensureDir(dir: string): Promise<void> {
-  await mkdir(dir, { recursive: true });
 }
 
 const SAFE_MIME_TO_EXT: Record<string, string> = {
@@ -93,10 +101,12 @@ function createGeneratedFilename(
   return `${randomUUID()}${ext}`;
 }
 
+const SNIFF_HEAD_BYTES = 65536;
+
 async function readFileHead(filePath: string): Promise<Buffer> {
   const handle = await open(filePath, 'r');
   try {
-    const buffer = Buffer.alloc(65536);
+    const buffer = Buffer.alloc(SNIFF_HEAD_BYTES);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
     return buffer.subarray(0, bytesRead);
   } finally {
@@ -206,14 +216,11 @@ function mimeMatches(detected: string, accept: string[]): boolean {
   });
 }
 
-async function validateFileContent(
-  filePath: string,
-  accept: string[],
-): Promise<void> {
+function validateHeadBuffer(head: Buffer, accept: string[]): void {
   // Always sniff — never trust the client-declared MIME/Content-Type. Types
   // such as application/octet-stream, text/csv or unknown types would
   // otherwise skip magic-byte inspection and be admitted on attacker input.
-  const detected = detectMime(await readFileHead(filePath));
+  const detected = detectMime(head);
 
   // Content whose type we can positively detect must be consistent with an
   // accepted type; mismatches (e.g. a script disguised as image/png) reject.
@@ -242,14 +249,24 @@ async function validateFileContent(
   }
 }
 
+export interface UseUploadOptions {
+  /** Automatically delete uploaded files after the handler completes. */
+  autoCleanup?: boolean;
+  /**
+   * Default pluggable storage backend used for fields that do not specify
+   * their own `storage` backend. Defaults to `new DiskUploadStorage()`.
+   */
+  storage?: UploadStorage;
+}
+
 /**
- * Validates multipart part MIME headers as a fast pre-check, then verifies the
- * saved file's magic bytes for known content types before route handlers run.
+ * Validates multipart part MIME headers as a fast pre-check, streams uploads
+ * through the configured storage backend (disk, memory, or custom S3/R2/GCS
+ * stream), and verifies magic bytes on the first 64 KiB before route handlers run.
  */
-export function useUpload(
-  app: Axiomify,
-  options: { autoCleanup?: boolean } = {},
-): void {
+export function useUpload(app: Axiomify, options: UseUploadOptions = {}): void {
+  const defaultStorage = options.storage ?? new DiskUploadStorage();
+
   app.addHook(
     'onPreHandler',
     async (req: AxiomifyRequest, _res: AxiomifyResponse, match: any) => {
@@ -263,15 +280,28 @@ export function useUpload(
       if (!mutableReq.uploadedFiles) {
         mutableReq.uploadedFiles = [];
       }
+      const storedEntries: Array<{
+        storage: UploadStorage;
+        ref: StoredFileRef;
+      }> = [];
+
       if (!mutableReq.cleanup) {
         mutableReq.cleanup = async () => {
+          const tasks: Promise<unknown>[] = [];
+          if (storedEntries.length > 0) {
+            const entries = storedEntries.splice(0);
+            for (const entry of entries) {
+              tasks.push(entry.storage.delete(entry.ref).catch(() => {}));
+            }
+          }
           if (mutableReq.uploadedFiles.length > 0) {
-            await Promise.allSettled(
-              mutableReq.uploadedFiles.map((p: string) =>
-                unlink(p).catch(() => {}),
-              ),
-            );
-            mutableReq.uploadedFiles = [];
+            const paths = mutableReq.uploadedFiles.splice(0);
+            for (const p of paths) {
+              if (p) tasks.push(unlink(p).catch(() => {}));
+            }
+          }
+          if (tasks.length > 0) {
+            await Promise.allSettled(tasks);
           }
         };
       }
@@ -311,13 +341,6 @@ export function useUpload(
           (sum: number, config: any) => sum + (config.maxFiles ?? 1),
           0,
         );
-        // Busboy's `fileSize` is a single stream-wide ceiling applied to every
-        // file, so it can only be the largest per-field limit and cannot
-        // enforce a smaller field's limit on its own. The authoritative
-        // per-field limit is enforced by the byte counter in the `data`
-        // handler below, which aborts (and unlinks) the moment a field's own
-        // `config.maxSize` is exceeded — bounding any overshoot to a single
-        // chunk. The Busboy ceiling is kept as a coarse backstop.
         const maxFileSize = Math.max(
           ...Object.values(fileSchema).map((config: any) => config.maxSize),
         );
@@ -335,7 +358,8 @@ export function useUpload(
 
         busboy.on('file', (fieldname, file, info) => {
           const writeTask = (async () => {
-            let savePath = '';
+            let storedRef: StoredFileRef | null = null;
+            let activeStorage: UploadStorage = defaultStorage;
             try {
               const config =
                 !FORBIDDEN_FIELD_KEYS.has(fieldname) &&
@@ -349,6 +373,8 @@ export function useUpload(
                     `(reported MIME: ${info.mimeType})`,
                 );
               }
+
+              activeStorage = config.storage ?? defaultStorage;
 
               const safeOriginal = sanitizeFilename(info.filename);
               let finalName = safeOriginal;
@@ -376,30 +402,107 @@ export function useUpload(
                 );
               }
 
-              // Atomic directory creation — no TOCTOU race between exists-check and mkdir.
-              await ensureDir(config.autoSaveTo);
+              let byteCount = 0;
+              const headChunks: Buffer[] = [];
+              let headBytes = 0;
 
-              savePath = path.join(config.autoSaveTo, finalName);
-              const rootResolved = path.resolve(config.autoSaveTo);
-              const savePathResolved = path.resolve(savePath);
-              if (
-                !savePathResolved.startsWith(rootResolved + path.sep) &&
-                savePathResolved !== rootResolved
-              ) {
-                throw new Error(
-                  `Refusing to write "${finalName}" outside of "${config.autoSaveTo}"`,
-                );
+              let sourceStream: any = file;
+              if (typeof (file as any).pipe === 'function') {
+                const guardedStream = new Transform({
+                  transform(chunk, _encoding, callback) {
+                    const buf = Buffer.isBuffer(chunk)
+                      ? chunk
+                      : Buffer.from(chunk);
+                    byteCount += buf.length;
+                    if (byteCount > config.maxSize) {
+                      callback(
+                        new Error(
+                          `File "${fieldname}" exceeds limit of ${config.maxSize} bytes`,
+                        ),
+                      );
+                      return;
+                    }
+                    if (
+                      config.validateContent !== false &&
+                      headBytes < SNIFF_HEAD_BYTES
+                    ) {
+                      const remaining = SNIFF_HEAD_BYTES - headBytes;
+                      const slice =
+                        buf.length <= remaining
+                          ? buf
+                          : buf.subarray(0, remaining);
+                      headChunks.push(Buffer.from(slice));
+                      headBytes += slice.length;
+                    }
+                    callback(null, buf);
+                  },
+                });
+                file.on('error', (err) => guardedStream.destroy(err));
+                file.pipe(guardedStream);
+                sourceStream = guardedStream;
+              } else {
+                file.on('data', (data: Buffer | string) => {
+                  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+                  byteCount += buf.length;
+                  if (byteCount > config.maxSize) {
+                    file.destroy?.(
+                      new Error(
+                        `File "${fieldname}" exceeds limit of ${config.maxSize} bytes`,
+                      ),
+                    );
+                  }
+                });
               }
 
-              let byteCount = 0;
+              storedRef = await activeStorage.put(sourceStream, {
+                fieldName: fieldname,
+                originalName: info.filename,
+                savedName: finalName,
+                mimeType: info.mimeType,
+                maxSize: config.maxSize,
+                autoSaveTo: config.autoSaveTo,
+              });
+
+              const entry = { storage: activeStorage, ref: storedRef };
+              storedEntries.push(entry);
+              if (storedRef.path) {
+                mutableReq.uploadedFiles.push(storedRef.path);
+              }
+
+              if (config.validateContent !== false) {
+                let head: Buffer;
+                if (headBytes > 0) {
+                  head =
+                    headChunks.length === 1
+                      ? headChunks[0]
+                      : Buffer.concat(headChunks, headBytes);
+                } else if (storedRef.path) {
+                  head = await readFileHead(storedRef.path);
+                } else {
+                  head = Buffer.alloc(0);
+                }
+                validateHeadBuffer(head, config.accept);
+              }
 
               const uploadedFile: UploadedFile = {
                 originalName: info.filename,
                 savedName: finalName,
-                path: savePath,
-                size: 0,
+                path: storedRef.path,
+                size: storedRef.size || byteCount,
                 mimetype: info.mimeType,
+                ...(storedRef.buffer !== undefined
+                  ? { buffer: storedRef.buffer }
+                  : {}),
+                ...(storedRef.key !== undefined ? { key: storedRef.key } : {}),
+                ...(storedRef.url !== undefined ? { url: storedRef.url } : {}),
+                ...(storedRef.etag !== undefined
+                  ? { etag: storedRef.etag }
+                  : {}),
+                ...(storedRef.metadata !== undefined
+                  ? { metadata: storedRef.metadata }
+                  : {}),
               };
+
               const existing = mutableReq.files[fieldname] as
                 UploadedFile | UploadedFile[] | undefined;
               if (existing === undefined) {
@@ -409,40 +512,18 @@ export function useUpload(
               } else {
                 mutableReq.files[fieldname] = [existing, uploadedFile];
               }
-
-              // Authoritative per-field size enforcement: abort as soon as the
-              // field's own limit is crossed (the catch block unlinks the
-              // partial file). This is what actually caps a small-limit field,
-              // independent of Busboy's stream-wide `fileSize` ceiling.
-              file.on('data', (data) => {
-                byteCount += data.length;
-                if (byteCount > config.maxSize) {
-                  file.destroy(
-                    new Error(
-                      `File "${fieldname}" exceeds limit of ${config.maxSize} bytes`,
-                    ),
-                  );
-                }
-              });
-
-              // Track the path before streaming begins so an aborted request
-              // can remove a partially written file, not only completed ones.
-              mutableReq.uploadedFiles.push(savePath);
-              await pipeline(
-                file,
-                createWriteStream(savePath, { flags: 'wx' }),
-              );
-              uploadedFile.size = byteCount;
-
-              if (config.validateContent !== false) {
-                await validateFileContent(savePath, config.accept);
-              }
             } catch (err) {
               file.resume();
-              if (savePath) {
-                const idx = mutableReq.uploadedFiles.indexOf(savePath);
-                if (idx !== -1) mutableReq.uploadedFiles.splice(idx, 1);
-                await unlink(savePath).catch(() => {});
+              if (storedRef) {
+                const entryIdx = storedEntries.findIndex(
+                  (e) => e.ref === storedRef,
+                );
+                if (entryIdx !== -1) storedEntries.splice(entryIdx, 1);
+                if (storedRef.path) {
+                  const idx = mutableReq.uploadedFiles.indexOf(storedRef.path);
+                  if (idx !== -1) mutableReq.uploadedFiles.splice(idx, 1);
+                }
+                await activeStorage.delete(storedRef).catch(() => {});
               }
               safeReject(err);
             }

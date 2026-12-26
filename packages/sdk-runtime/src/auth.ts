@@ -13,6 +13,11 @@ export class StaticTokenProvider implements AuthProvider {
   }
 }
 
+export interface OAuth2BearerOptions {
+  /** Custom `fetch` implementation (avoids relying on `globalThis.fetch`). */
+  fetch?: typeof fetch;
+}
+
 export class OAuth2BearerProvider implements AuthProvider {
   private currentToken: string | null = null;
   private expiresAt: number = 0;
@@ -23,6 +28,7 @@ export class OAuth2BearerProvider implements AuthProvider {
     private clientId: string,
     private clientSecret: string,
     private scope?: string,
+    private options?: OAuth2BearerOptions,
   ) {}
 
   async getToken(): Promise<string | null> {
@@ -43,7 +49,8 @@ export class OAuth2BearerProvider implements AuthProvider {
       });
       if (this.scope) body.append('scope', this.scope);
 
-      const res = await fetch(this.tokenUrl, {
+      const fetchImpl = this.options?.fetch ?? globalThis.fetch;
+      const res = await fetchImpl(this.tokenUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: body.toString(),

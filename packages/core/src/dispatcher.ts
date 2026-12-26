@@ -1,4 +1,4 @@
-import { getCompiledState } from './compiled';
+import { getCompiledState, type CompiledState } from './compiled';
 import type { HookManager } from './lifecycle';
 import type { Router } from './router';
 import type {
@@ -6,8 +6,54 @@ import type {
   AxiomifyResponse,
   RouteDefinition,
 } from './types';
-import { ValidationError } from './validation';
 import type { ValidationCompiler } from './validation';
+import { ValidationError } from './validation';
+
+const MATCHED_ROUTE_SYMBOL = Symbol.for('axiomify.matchedRoute');
+
+function isThenable(value: unknown): value is Promise<void> {
+  return (
+    value !== undefined &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === 'function'
+  );
+}
+
+/**
+ * Checks request abort state WITHOUT eagerly triggering `NativeRequest`'s
+ * lazy `signal` getter (which allocates an `AbortController`). Falls back to
+ * `req.signal?.aborted` for plain/custom request objects.
+ */
+function isRequestAborted(req: AxiomifyRequest): boolean {
+  const fast = (req as unknown as { isAborted?: () => boolean }).isAborted;
+  if (typeof fast === 'function') return fast.call(req);
+  return req.signal?.aborted === true;
+}
+
+function recordMatchedRoute(
+  req: AxiomifyRequest,
+  route: RouteDefinition,
+): void {
+  if ('_matchedRoute' in req) {
+    (req as unknown as { _matchedRoute?: RouteDefinition })._matchedRoute =
+      route;
+  } else {
+    (req as unknown as Record<symbol, RouteDefinition>)[MATCHED_ROUTE_SYMBOL] =
+      route;
+  }
+}
+
+/** @internal Retrieves the matched route definition recorded on a request. */
+export function getMatchedRouteForRequest(
+  req: AxiomifyRequest,
+): RouteDefinition | undefined {
+  return (
+    (req as unknown as { _matchedRoute?: RouteDefinition })._matchedRoute ??
+    (req as unknown as Record<symbol, RouteDefinition | undefined>)[
+      MATCHED_ROUTE_SYMBOL
+    ]
+  );
+}
 
 export class RequestDispatcher {
   private _notFoundHandler: (
@@ -73,24 +119,23 @@ export class RequestDispatcher {
         return;
       }
 
-      await this.executeMatchedRoute(req, res, match.route, reqParams);
+      const execRet = this._executeMatchedRouteSync(
+        req,
+        res,
+        match.route,
+        reqParams,
+      );
+      if (execRet) await execRet;
     } catch (err) {
       await this.handleError(err, req, res);
     } finally {
-      if (res.isStreaming) {
-        res.onStreamClose = () => {
-          const onCloseRet = this.hooks.runSafe('onClose', req, res);
-          if (onCloseRet) onCloseRet.catch(() => {});
-        };
-      } else {
-        const onCloseRet = this.hooks.runSafe('onClose', req, res);
-        if (onCloseRet) await onCloseRet;
-      }
+      const closeRet = this._finalizeClose(req, res);
+      if (closeRet) await closeRet;
     }
   }
 
   /**
-   * Entry point for adapters that perform their own routing (uWS)
+   * Async entry point for adapters that perform their own routing (uWS)
    * and hand off a pre-resolved route + params to the dispatcher.
    *
    * @internal — adapter use only. Not part of the public Axiomify API.
@@ -101,92 +146,305 @@ export class RequestDispatcher {
     route: RouteDefinition,
     params: Record<string, string>,
   ): Promise<void> {
-    try {
-      const onRequestRet = this.hooks.run('onRequest', req, res);
-      if (onRequestRet) await onRequestRet;
-      if (res.headersSent) return;
-      await this.executeMatchedRoute(req, res, route, params);
-    } catch (err) {
-      await this.handleError(err, req, res);
-    } finally {
-      if (res.isStreaming) {
-        res.onStreamClose = () => {
-          const onCloseRet = this.hooks.runSafe('onClose', req, res);
-          if (onCloseRet) onCloseRet.catch(() => {});
-        };
-      } else {
-        const onCloseRet = this.hooks.runSafe('onClose', req, res);
-        if (onCloseRet) await onCloseRet;
-      }
-    }
+    const ret = this.handleMatchedRouteFast(req, res, route, params);
+    if (ret) await ret;
   }
 
-  private async executeMatchedRoute(
+  /**
+   * Zero-Promise synchronous-first entry point for pre-routed adapters.
+   * Returns `undefined` synchronously when hooks and route handler complete
+   * synchronously; transitions seamlessly to a Promise only if any step
+   * yields a thenable or throws asynchronously.
+   *
+   * @internal — adapter use only.
+   */
+  public handleMatchedRouteFast(
     req: AxiomifyRequest,
     res: AxiomifyResponse,
     route: RouteDefinition,
-    params: Record<string, string>,
+    params: Record<string, string> | undefined,
+    compiledState?: CompiledState,
+  ): void | Promise<void> {
+    try {
+      const hooks = this.hooks.hooks;
+
+      // Ultra-fast straight-line path when no lifecycle hooks, no response
+      // schema, non-HEAD, and single-step pipeline (e.g. GET /ping, params,
+      // GET /protected). Zero intermediate frames, zero lazy params allocation.
+      if (
+        compiledState !== undefined &&
+        !compiledState.hasResponseSchema &&
+        req.method !== 'HEAD' &&
+        hooks.onRequest.length === 0 &&
+        hooks.onPreHandler.length === 0 &&
+        hooks.onPostHandler.length === 0 &&
+        hooks.onClose.length === 0 &&
+        compiledState.pipeline.length === 1
+      ) {
+        if (params !== undefined && req.params !== params) {
+          Object.assign(req.params as Record<string, string>, params);
+        }
+        const ret = compiledState.pipeline[0](req, res);
+        if (isThenable(ret)) {
+          return this._wrapAsyncCompletion(ret, req, res);
+        }
+        return;
+      }
+
+      if (hooks.onRequest.length > 0) {
+        const onRequestRet = this.hooks.run('onRequest', req, res);
+        if (isThenable(onRequestRet)) {
+          return this._resumeAfterOnRequest(
+            onRequestRet,
+            req,
+            res,
+            route,
+            params,
+            compiledState,
+          );
+        }
+        if (res.headersSent) {
+          return this._finalizeClose(req, res);
+        }
+      }
+
+      const execRet = this._executeMatchedRouteSync(
+        req,
+        res,
+        route,
+        params,
+        compiledState,
+      );
+      if (isThenable(execRet)) {
+        return this._wrapAsyncCompletion(execRet, req, res);
+      }
+
+      return this._finalizeClose(req, res);
+    } catch (err) {
+      return this._handleErrorAndClose(err, req, res);
+    }
+  }
+
+  private async _resumeAfterOnRequest(
+    pending: Promise<void>,
+    req: AxiomifyRequest,
+    res: AxiomifyResponse,
+    route: RouteDefinition,
+    params: Record<string, string> | undefined,
+    compiledState?: CompiledState,
   ): Promise<void> {
-    // Skip the params copy when params IS req.params (the router-routed path
-    // writes directly into req.params, so no copy is needed). For the adapter-
-    // routed path, copy via Object.assign — faster than for-in on plain objects
-    // because V8's Object.assign uses inline caches and skips prototype walk.
-    const reqParams = req.params as Record<string, string>;
-    if (reqParams !== params) {
-      Object.assign(reqParams, params);
+    try {
+      await pending;
+      if (!res.headersSent) {
+        const execRet = this._executeMatchedRouteSync(
+          req,
+          res,
+          route,
+          params,
+          compiledState,
+        );
+        if (execRet) await execRet;
+      }
+    } catch (err) {
+      await this.handleError(err, req, res);
+    } finally {
+      const closeRet = this._finalizeClose(req, res);
+      if (closeRet) await closeRet;
+    }
+  }
+
+  private async _wrapAsyncCompletion(
+    pending: Promise<void>,
+    req: AxiomifyRequest,
+    res: AxiomifyResponse,
+  ): Promise<void> {
+    try {
+      await pending;
+    } catch (err) {
+      await this.handleError(err, req, res);
+    } finally {
+      const closeRet = this._finalizeClose(req, res);
+      if (closeRet) await closeRet;
+    }
+  }
+
+  private async _handleErrorAndClose(
+    err: unknown,
+    req: AxiomifyRequest,
+    res: AxiomifyResponse,
+  ): Promise<void> {
+    try {
+      await this.handleError(err, req, res);
+    } finally {
+      const closeRet = this._finalizeClose(req, res);
+      if (closeRet) await closeRet;
+    }
+  }
+
+  private _finalizeClose(
+    req: AxiomifyRequest,
+    res: AxiomifyResponse,
+  ): void | Promise<void> {
+    if (this.hooks.hooks.onClose.length === 0) return;
+    if (res.isStreaming) {
+      res.onStreamClose = () => {
+        const onCloseRet = this.hooks.runSafe('onClose', req, res);
+        if (onCloseRet) onCloseRet.catch(() => {});
+      };
+      return;
+    }
+    return this.hooks.runSafe('onClose', req, res);
+  }
+
+  private _executeMatchedRouteSync(
+    req: AxiomifyRequest,
+    res: AxiomifyResponse,
+    route: RouteDefinition,
+    params: Record<string, string> | undefined,
+    compiledState?: CompiledState,
+  ): void | Promise<void> {
+    recordMatchedRoute(req, route);
+
+    if (params !== undefined && req.params !== params) {
+      Object.assign(req.params as Record<string, string>, params);
     }
 
-    // Run onPreHandler hooks at dispatch time (not baked into the compiled
-    // pipeline) so late-registered hooks still execute and we pay zero cost
-    // when no onPreHandler hooks are registered.
     const preHandlerList = this.hooks.hooks.onPreHandler;
     if (preHandlerList.length > 0) {
-      const ret = this.hooks.run('onPreHandler', req, res, {
+      const preRet = this.hooks.run('onPreHandler', req, res, {
         route,
-        params: reqParams,
+        params: (params ?? req.params) as Record<string, string>,
       });
-      if (ret) await ret;
+      if (isThenable(preRet)) {
+        return this._resumeAfterPreHandler(
+          preRet,
+          req,
+          res,
+          route,
+          params,
+          compiledState,
+        );
+      }
       if (res.headersSent) return;
     }
 
-    const { pipeline, hasResponseSchema } = getCompiledState(route);
-    const routeId = `${route.method}:${route.path}`;
+    return this._runPipelineSync(req, res, route, params, compiledState);
+  }
 
-    // Instantiate ValidatingResponse only when the route has a response schema,
-    // or when HEAD must suppress the body (RFC 9110 §9.3.2).
-    // For the common case — schema-less non-HEAD requests — we skip the wrapper
-    // entirely, saving one object allocation and one delegation chain per request.
-    const needsWrapper = hasResponseSchema || req.method === 'HEAD';
+  private async _resumeAfterPreHandler(
+    pending: Promise<void>,
+    req: AxiomifyRequest,
+    res: AxiomifyResponse,
+    route: RouteDefinition,
+    params: Record<string, string> | undefined,
+    compiledState?: CompiledState,
+  ): Promise<void> {
+    await pending;
+    if (res.headersSent) return;
+    const ret = this._runPipelineSync(req, res, route, params, compiledState);
+    if (ret) await ret;
+  }
+
+  private _runPipelineSync(
+    req: AxiomifyRequest,
+    res: AxiomifyResponse,
+    route: RouteDefinition,
+    params: Record<string, string> | undefined,
+    compiledState?: CompiledState,
+  ): void | Promise<void> {
+    const state = compiledState ?? getCompiledState(route);
+    const pipeline = state.pipeline;
+    const needsWrapper = state.hasResponseSchema || req.method === 'HEAD';
     const dispatchRes: AxiomifyResponse = needsWrapper
-      ? new ValidatingResponse(res, this.validator, req.method, routeId)
+      ? new ValidatingResponse(
+          res,
+          this.validator,
+          req.method,
+          state.routeId ?? `${route.method}:${route.path}`,
+        )
       : res;
 
-    // Unroll single-step pipeline: avoid loop + conditional overhead for the
-    // common case of no plugins + no schema (just the handler).
-    //
-    // Sync fast-path: check whether the return value is a Promise before
-    // awaiting — avoids creating a microtask for synchronous middleware/handlers
-    // (the common case for lightweight in-process operations).
     if (pipeline.length === 1) {
-      if (!req.signal?.aborted) {
+      if (!isRequestAborted(req)) {
         const ret = pipeline[0](req, dispatchRes);
-        if (ret !== undefined && typeof (ret as any).then === 'function')
-          await ret;
+        if (isThenable(ret)) {
+          return this.hooks.hooks.onPostHandler.length > 0
+            ? this._resumeAfterPipeline(ret, req, dispatchRes, route, params)
+            : ret;
+        }
       }
     } else {
       for (let i = 0; i < pipeline.length; i++) {
-        if (dispatchRes.headersSent || req.signal?.aborted) break;
+        if (dispatchRes.headersSent || isRequestAborted(req)) break;
         const ret = pipeline[i](req, dispatchRes);
-        if (ret !== undefined && typeof (ret as any).then === 'function')
-          await ret;
+        if (isThenable(ret)) {
+          if (
+            i + 1 === pipeline.length &&
+            this.hooks.hooks.onPostHandler.length === 0
+          ) {
+            return ret;
+          }
+          return this._resumePipelineLoop(
+            pipeline,
+            i + 1,
+            ret,
+            req,
+            dispatchRes,
+            route,
+            params,
+          );
+        }
       }
     }
 
-    const postRet = this.hooks.run('onPostHandler', req, dispatchRes, {
-      route,
-      params,
-    });
-    if (postRet) await postRet;
+    if (this.hooks.hooks.onPostHandler.length > 0) {
+      return this.hooks.run('onPostHandler', req, dispatchRes, {
+        route,
+        params: (params ?? req.params) as Record<string, string>,
+      });
+    }
+    return;
+  }
+
+  private async _resumeAfterPipeline(
+    pending: Promise<void>,
+    req: AxiomifyRequest,
+    dispatchRes: AxiomifyResponse,
+    route: RouteDefinition,
+    params: Record<string, string> | undefined,
+  ): Promise<void> {
+    await pending;
+    if (this.hooks.hooks.onPostHandler.length > 0) {
+      const postRet = this.hooks.run('onPostHandler', req, dispatchRes, {
+        route,
+        params: (params ?? req.params) as Record<string, string>,
+      });
+      if (postRet) await postRet;
+    }
+  }
+
+  private async _resumePipelineLoop(
+    pipeline: CompiledState['pipeline'],
+    startIdx: number,
+    pending: Promise<void>,
+    req: AxiomifyRequest,
+    dispatchRes: AxiomifyResponse,
+    route: RouteDefinition,
+    params: Record<string, string> | undefined,
+  ): Promise<void> {
+    await pending;
+    for (let i = startIdx; i < pipeline.length; i++) {
+      if (dispatchRes.headersSent || isRequestAborted(req)) break;
+      const ret = pipeline[i](req, dispatchRes);
+      if (isThenable(ret)) await ret;
+    }
+    if (this.hooks.hooks.onPostHandler.length > 0) {
+      const postRet = this.hooks.run('onPostHandler', req, dispatchRes, {
+        route,
+        params: (params ?? req.params) as Record<string, string>,
+      });
+      if (postRet) await postRet;
+    }
   }
 
   private async handleError(
@@ -200,8 +458,6 @@ export class RequestDispatcher {
 
     const anyErr = err as Record<string, unknown>;
 
-    // Derive HTTP status code from error. HttpError / AxiomifyError / ValidationError
-    // all carry .statusCode; plain Error objects default to 500.
     const statusCode =
       typeof anyErr.statusCode === 'number'
         ? anyErr.statusCode
@@ -214,7 +470,6 @@ export class RequestDispatcher {
         ? anyErr.message
         : 'Internal Server Error';
 
-    // ValidationError carries structured field errors; always safe to send.
     if (err instanceof ValidationError) {
       res
         .status(err.statusCode || 400)
@@ -224,8 +479,6 @@ export class RequestDispatcher {
 
     const isProduction = process.env.NODE_ENV === 'production';
     if (isProduction) {
-      // In production: never leak internal details.
-      // Known HTTP errors (4xx) surface their message; 5xx are generic.
       if (statusCode < 500) {
         res.status(statusCode).send(null, message);
       } else {
@@ -239,11 +492,7 @@ export class RequestDispatcher {
       return;
     }
 
-    // Non-production: surface structured error detail but NEVER include stack
-    // traces in the HTTP response body — stacks belong in server logs only.
-    // Stack trace leakage in staging/dev has caused real breaches.
     if (typeof anyErr.stack === 'string') {
-      // Log internally
       console.error('[Axiomify] Unhandled error:', anyErr.stack);
     }
 
@@ -252,23 +501,6 @@ export class RequestDispatcher {
   }
 }
 
-/**
- * Wraps a response to perform response-schema validation on the first send()
- * call, and to handle HEAD-method body suppression.
- *
- * Only instantiated when the route has a schema.response defined.
- * For all other routes the dispatcher uses the inner response directly.
- *
- * Every `AxiomifyResponse` member is forwarded by hand rather than through a
- * generic Proxy (the extra indirection isn't worth paying on a path this
- * hot). Because `cookie`, `clearCookie`, `sseInit`, `sseSend`, `isStreaming`
- * and `onStreamClose` are all OPTIONAL on the interface, `implements
- * AxiomifyResponse` does NOT catch a forwarder that's missing for a new
- * optional member — `tests/dispatcher-forwarding.test.ts` is the actual
- * safety net: it asserts every property a real adapter response exposes
- * also exists here. Update that test's reference shape (and this class)
- * together whenever `AxiomifyResponse` gains a new member.
- */
 class ValidatingResponse implements AxiomifyResponse {
   private _sent = false;
   constructor(
@@ -291,6 +523,18 @@ class ValidatingResponse implements AxiomifyResponse {
   }
   removeHeader(key: string): this {
     this.inner.removeHeader(key);
+    return this;
+  }
+  setTrailer(name: string, value: string): this {
+    if (
+      !this.inner.capabilities?.trailers ||
+      typeof this.inner.setTrailer !== 'function'
+    ) {
+      throw new Error(
+        '[Axiomify] The active adapter does not support HTTP trailers.',
+      );
+    }
+    this.inner.setTrailer(name, value);
     return this;
   }
   cookie(
@@ -331,7 +575,7 @@ class ValidatingResponse implements AxiomifyResponse {
         this.inner.statusCode,
       );
     }
-    this.inner.send(data, message); // NativeResponse handles HEAD suppression
+    this.inner.send(data, message);
   }
 
   sendRaw(payload: any, contentType?: string): void {
@@ -357,7 +601,11 @@ class ValidatingResponse implements AxiomifyResponse {
     }
     this.inner.sseInit(ms);
   }
-  sseSend(data: any, event?: string): void {
+  sseSend(
+    data: any,
+    event?: string,
+    meta?: import('./types').SseFrameMeta,
+  ): void {
     if (
       !this.inner.capabilities?.sse ||
       typeof this.inner.sseSend !== 'function'
@@ -366,7 +614,22 @@ class ValidatingResponse implements AxiomifyResponse {
         '[Axiomify] The active adapter does not implement SSE responses.',
       );
     }
-    this.inner.sseSend(data, event);
+    if (meta !== undefined) {
+      this.inner.sseSend(data, event, meta);
+    } else {
+      this.inner.sseSend(data, event);
+    }
+  }
+  async sse(
+    source: AsyncIterable<import('./types').SseEvent>,
+    options?: import('./types').SseStreamOptions,
+  ): Promise<void> {
+    if (!this.inner.capabilities?.sse || typeof this.inner.sse !== 'function') {
+      throw new Error(
+        '[Axiomify] The active adapter does not implement SSE responses.',
+      );
+    }
+    await this.inner.sse(source, options);
   }
   get statusCode(): number {
     return this.inner.statusCode;

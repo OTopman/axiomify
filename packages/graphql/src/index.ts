@@ -16,16 +16,48 @@ import {
   specifiedRules,
   validate,
   ValidationContext,
+  type ValidationRule,
 } from 'graphql';
+import {
+  MemoryPersistedQueryStore,
+  resolvePersistedQuery,
+  type PersistedQueriesOptions,
+  type PersistedQueryStore,
+} from './apq';
+import {
+  registerGraphQLSubscriptions,
+  type GraphQLSubscriptionsOptions,
+} from './subscriptions';
+
+export {
+  MemoryPersistedQueryStore,
+  type GraphQLSubscriptionsOptions,
+  type PersistedQueriesOptions,
+  type PersistedQueryStore,
+};
 
 export type GraphQLContextFactory<TContext = Record<string, unknown>> = (
   req: AxiomifyRequest,
   res: AxiomifyResponse,
 ) => TContext | Promise<TContext>;
 
-export interface GraphQLPluginOptions<TContext = Record<string, unknown>> {
+export type GraphQLLoadersFactory<
+  TContext = Record<string, unknown>,
+  TLoaders = Record<string, unknown>,
+> = (ctx: TContext, req: AxiomifyRequest) => TLoaders | Promise<TLoaders>;
+
+export interface GraphQLPluginOptions<
+  TContext = Record<string, unknown>,
+  TLoaders = Record<string, unknown>,
+> {
   schema: GraphQLSchema;
   context?: GraphQLContextFactory<TContext>;
+  /**
+   * Optional per-request DataLoader factory. Invoked fresh for every GraphQL
+   * execution (including each operation in a batch or subscription) and
+   * attached to `contextValue.loaders`, preventing cross-request cache leaks.
+   */
+  loaders?: GraphQLLoadersFactory<TContext, TLoaders>;
   path?: string;
   /**
    * Serve the GraphiQL playground. Disable in production.
@@ -53,7 +85,7 @@ export interface GraphQLPluginOptions<TContext = Record<string, unknown>> {
    * @default 10000
    */
   maxVariablesLength?: number;
-  validationRules?: ReadonlyArray<never>;
+  validationRules?: ReadonlyArray<ValidationRule>;
   /**
    * Disables GraphQL introspection queries (__schema, __type).
    *
@@ -63,6 +95,29 @@ export interface GraphQLPluginOptions<TContext = Record<string, unknown>> {
    * option to override the environment-based default.
    */
   disableIntrospection?: boolean;
+  /**
+   * Opt-in Apollo Automatic Persisted Queries (APQ v1) over a pluggable store
+   * (defaults to a bounded in-memory LRU store when `true`).
+   * @default false
+   */
+  persistedQueries?: boolean | PersistedQueriesOptions;
+  /**
+   * Opt-in JSON array query batching on POST requests. Disabled by default to
+   * prevent query batching amplification attacks.
+   * @default false
+   */
+  allowBatching?: boolean;
+  /**
+   * Maximum operations permitted in a single batched POST array when
+   * `allowBatching: true`.
+   * @default 10
+   */
+  maxBatchSize?: number;
+  /**
+   * Opt-in WebSocket subscriptions implementing the `graphql-transport-ws`
+   * subprotocol over `app.ws()`, enforcing the same validation & abuse limits.
+   */
+  subscriptions?: boolean | GraphQLSubscriptionsOptions<TContext, TLoaders>;
 }
 
 export interface GraphQLResult {
@@ -269,14 +324,15 @@ function buildPlaygroundHtml(graphqlPath: string): string {
 </html>`;
 }
 
-export function useGraphQL<TContext = Record<string, unknown>>(
-  app: Axiomify,
-  options: GraphQLPluginOptions<TContext>,
-): void {
+export function useGraphQL<
+  TContext = Record<string, unknown>,
+  TLoaders = Record<string, unknown>,
+>(app: Axiomify, options: GraphQLPluginOptions<TContext, TLoaders>): void {
   const isProduction = process.env.NODE_ENV === 'production';
   const {
     schema,
     context: contextFactory,
+    loaders: loadersFactory,
     path: rawPath = '/graphql',
     playground = !isProduction,
     playgroundPath: rawPlaygroundPath,
@@ -286,7 +342,19 @@ export function useGraphQL<TContext = Record<string, unknown>>(
     maxQueryLength = 10000,
     maxVariablesLength = 10000,
     validationRules = [],
+    allowBatching = false,
+    maxBatchSize = 10,
   } = options;
+
+  const apqEnabled = Boolean(options.persistedQueries);
+  const apqOpts: PersistedQueriesOptions =
+    typeof options.persistedQueries === 'object'
+      ? options.persistedQueries
+      : {};
+  const apqStore: PersistedQueryStore | null = apqEnabled
+    ? (apqOpts.store ?? new MemoryPersistedQueryStore(apqOpts.maxEntries))
+    : null;
+  const apqTtl = apqOpts.ttlSeconds ?? 3600;
 
   // Default: disable introspection in production, enable in dev/test.
   // Explicit option always wins so callers can override in either direction.
@@ -297,7 +365,7 @@ export function useGraphQL<TContext = Record<string, unknown>>(
     rawPlaygroundPath ??
     (gqlPath.endsWith('/') ? `${gqlPath}playground` : `${gqlPath}/playground`);
 
-  const allRules = [
+  const allRules: ValidationRule[] = [
     ...specifiedRules,
     ...(disableIntrospection ? [NoSchemaIntrospectionCustomRule] : []),
     ...validationRules,
@@ -313,58 +381,81 @@ export function useGraphQL<TContext = Record<string, unknown>>(
     );
   }
 
-  async function executeGraphQL(
+  interface SingleExecutionOutcome {
+    status: number;
+    result: GraphQLResult;
+    allowHeader?: string;
+  }
+
+  async function runSingleOperation(
     req: AxiomifyRequest,
     res: AxiomifyResponse,
     body: {
       query?: string;
       operationName?: string;
       variables?: Record<string, unknown>;
+      extensions?: Record<string, unknown>;
     },
     allowedOperations: ('query' | 'mutation' | 'subscription')[] = [
       'query',
       'mutation',
     ],
-  ): Promise<void> {
-    const { query, operationName, variables } = body;
+  ): Promise<SingleExecutionOutcome> {
+    let { query } = body;
+    const { operationName, variables, extensions } = body;
+
+    if (apqStore && extensions?.persistedQuery) {
+      const apq = await resolvePersistedQuery(
+        query,
+        extensions,
+        apqStore,
+        apqTtl,
+        maxQueryLength,
+      );
+      if (apq.error) {
+        return {
+          status: 200,
+          result: { errors: [apq.error] },
+        };
+      }
+      query = apq.query;
+    }
 
     if (!query || typeof query !== 'string') {
-      return res
-        .status(400)
-        .sendRaw(
-          JSON.stringify({ errors: [{ message: 'Missing "query" field.' }] }),
-          'application/json',
-        );
+      return {
+        status: 400,
+        result: { errors: [{ message: 'Missing "query" field.' }] },
+      };
     }
 
     // L4 (CWE-400): reject oversized inputs before parse()/validate() so a
     // huge query or variables payload cannot exhaust CPU/memory in the parser.
     if (query.length > maxQueryLength) {
-      return res.status(400).sendRaw(
-        JSON.stringify({
+      return {
+        status: 400,
+        result: {
           errors: [
             {
               message: `Query exceeds maximum length of ${maxQueryLength} characters.`,
             },
           ],
-        }),
-        'application/json',
-      );
+        },
+      };
     }
 
     if (variables !== undefined && variables !== null) {
       const variablesLength = JSON.stringify(variables).length;
       if (variablesLength > maxVariablesLength) {
-        return res.status(400).sendRaw(
-          JSON.stringify({
+        return {
+          status: 400,
+          result: {
             errors: [
               {
                 message: `Variables exceed maximum length of ${maxVariablesLength} characters.`,
               },
             ],
-          }),
-          'application/json',
-        );
+          },
+        };
       }
     }
 
@@ -372,12 +463,12 @@ export function useGraphQL<TContext = Record<string, unknown>>(
     try {
       document = parse(query);
     } catch (parseErr: unknown) {
-      return res.status(400).sendRaw(
-        JSON.stringify({
+      return {
+        status: 400,
+        result: {
           errors: [{ message: (parseErr as Error).message }],
-        }),
-        'application/json',
-      );
+        },
+      };
     }
 
     // Reject disallowed operation types (e.g. mutations over GET).
@@ -385,40 +476,37 @@ export function useGraphQL<TContext = Record<string, unknown>>(
       for (const def of document.definitions) {
         const op = def as OperationDefinitionNode;
         if (op.operation && !allowedOperations.includes(op.operation)) {
-          res.header('Allow', 'POST');
-          return res.status(405).sendRaw(
-            JSON.stringify({
+          return {
+            status: 405,
+            allowHeader: 'POST',
+            result: {
               errors: [
                 {
                   message: `Operation type "${op.operation}" is not allowed on this endpoint.`,
                 },
               ],
-            }),
-            'application/json',
-          );
+            },
+          };
         }
       }
     }
 
-    // Abuse prevention limits are evaluated dynamically via validation rules in the validate pass.
-
     const validationErrors = validate(schema, document, allRules);
     if (validationErrors.length > 0) {
-      return res
-        .status(400)
-        .sendRaw(
-          JSON.stringify({ errors: formatGraphQLErrors(validationErrors) }),
-          'application/json',
-        );
+      return {
+        status: 400,
+        result: { errors: formatGraphQLErrors(validationErrors) },
+      };
     }
 
-    let ctx: TContext = {} as TContext;
+    let ctx: Record<string, unknown> = {};
     if (contextFactory) {
       try {
-        ctx = await contextFactory(req, res);
+        ctx = (await contextFactory(req, res)) as Record<string, unknown>;
       } catch (ctxErr: unknown) {
-        return res.status(500).sendRaw(
-          JSON.stringify({
+        return {
+          status: 500,
+          result: {
             errors: [
               {
                 message:
@@ -427,9 +515,29 @@ export function useGraphQL<TContext = Record<string, unknown>>(
                     : ((ctxErr as Error)?.message ?? 'Context error.'),
               },
             ],
-          }),
-          'application/json',
-        );
+          },
+        };
+      }
+    }
+
+    if (loadersFactory) {
+      try {
+        const loaders = await loadersFactory(ctx as TContext, req);
+        ctx = { ...ctx, loaders };
+      } catch (loaderErr: unknown) {
+        return {
+          status: 500,
+          result: {
+            errors: [
+              {
+                message:
+                  process.env.NODE_ENV === 'production'
+                    ? 'Context error.'
+                    : ((loaderErr as Error)?.message ?? 'Loader error.'),
+              },
+            ],
+          },
+        };
       }
     }
 
@@ -452,12 +560,11 @@ export function useGraphQL<TContext = Record<string, unknown>>(
           : {}),
       };
 
-      return res
-        .status(200)
-        .sendRaw(JSON.stringify(result), 'application/json');
+      return { status: 200, result };
     } catch (execErr: unknown) {
-      return res.status(500).sendRaw(
-        JSON.stringify({
+      return {
+        status: 500,
+        result: {
           errors: [
             {
               message:
@@ -466,21 +573,93 @@ export function useGraphQL<TContext = Record<string, unknown>>(
                   : ((execErr as Error)?.message ?? 'Execution error.'),
             },
           ],
-        }),
-        'application/json',
-      );
+        },
+      };
     }
+  }
+
+  async function executeGraphQL(
+    req: AxiomifyRequest,
+    res: AxiomifyResponse,
+    body: {
+      query?: string;
+      operationName?: string;
+      variables?: Record<string, unknown>;
+      extensions?: Record<string, unknown>;
+    },
+    allowedOperations: ('query' | 'mutation' | 'subscription')[] = [
+      'query',
+      'mutation',
+    ],
+  ): Promise<void> {
+    const outcome = await runSingleOperation(req, res, body, allowedOperations);
+    if (outcome.allowHeader) {
+      res.header('Allow', outcome.allowHeader);
+    }
+    res
+      .status(outcome.status)
+      .sendRaw(JSON.stringify(outcome.result), 'application/json');
   }
 
   app.route({
     method: 'POST',
     path: gqlPath,
     handler: async (req, res) => {
+      if (Array.isArray(req.body)) {
+        if (!allowBatching) {
+          return res.status(400).sendRaw(
+            JSON.stringify({
+              errors: [{ message: 'Batch queries are disabled.' }],
+            }),
+            'application/json',
+          );
+        }
+        if (req.body.length === 0) {
+          return res.status(400).sendRaw(
+            JSON.stringify({
+              errors: [{ message: 'Batch query array must not be empty.' }],
+            }),
+            'application/json',
+          );
+        }
+        if (req.body.length > maxBatchSize) {
+          return res.status(400).sendRaw(
+            JSON.stringify({
+              errors: [
+                {
+                  message: `Batch size ${req.body.length} exceeds maximum of ${maxBatchSize}.`,
+                },
+              ],
+            }),
+            'application/json',
+          );
+        }
+
+        const results: GraphQLResult[] = [];
+        for (const item of req.body) {
+          const op = (item && typeof item === 'object' ? item : {}) as Record<
+            string,
+            unknown
+          >;
+          const outcome = await runSingleOperation(req, res, {
+            query: op.query as string | undefined,
+            operationName: op.operationName as string | undefined,
+            variables: op.variables as Record<string, unknown> | undefined,
+            extensions: op.extensions as Record<string, unknown> | undefined,
+          });
+          results.push(outcome.result);
+        }
+        return res
+          .status(200)
+          .sendRaw(JSON.stringify(results), 'application/json');
+      }
+
       const body = req.body as Record<string, unknown>;
       await executeGraphQL(req, res, {
         query: body?.query as string | undefined,
         operationName: body?.operationName as string | undefined,
         variables: body?.variables as Record<string, unknown> | undefined,
+        extensions: body?.extensions as Record<string, unknown> | undefined,
       });
     },
   });
@@ -491,6 +670,7 @@ export function useGraphQL<TContext = Record<string, unknown>>(
     handler: async (req, res) => {
       const q = req.query as Record<string, string | undefined>;
       let variables: Record<string, unknown> | undefined;
+      let extensions: Record<string, unknown> | undefined;
 
       if (q.variables) {
         try {
@@ -505,14 +685,46 @@ export function useGraphQL<TContext = Record<string, unknown>>(
         }
       }
 
+      if (q.extensions) {
+        try {
+          extensions = JSON.parse(q.extensions);
+        } catch {
+          return res.status(400).sendRaw(
+            JSON.stringify({
+              errors: [{ message: 'Could not parse "extensions" as JSON.' }],
+            }),
+            'application/json',
+          );
+        }
+      }
+
       await executeGraphQL(
         req,
         res,
-        { query: q.query, operationName: q.operationName, variables },
+        {
+          query: q.query,
+          operationName: q.operationName,
+          variables,
+          extensions,
+        },
         ['query'],
       );
     },
   });
+
+  if (options.subscriptions) {
+    const subOpts: GraphQLSubscriptionsOptions<TContext, TLoaders> =
+      typeof options.subscriptions === 'object' ? options.subscriptions : {};
+    registerGraphQLSubscriptions(app, {
+      schema,
+      defaultPath: gqlPath,
+      validationRules: allRules,
+      maxQueryLength,
+      maxVariablesLength,
+      loaders: loadersFactory,
+      options: subOpts,
+    });
+  }
 
   if (playground) {
     app.route({

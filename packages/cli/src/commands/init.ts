@@ -115,10 +115,10 @@ export async function initProject(
     if (collisions.length > 0) {
       console.error(
         pc.red('❌ Refusing to overwrite existing files:\n') +
-        collisions.map((p) => `   - ${p}`).join('\n') +
-        pc.yellow(
-          "\n\nRe-run with '--force' if you really want to replace them.",
-        ),
+          collisions.map((p) => `   - ${p}`).join('\n') +
+          pc.yellow(
+            "\n\nRe-run with '--force' if you really want to replace them.",
+          ),
       );
       process.exit(1);
     }
@@ -340,7 +340,8 @@ export async function initProject(
   } else {
     console.log(
       pc.yellow(
-        `\n📦 Run "cd ${projectName} && ${answers.packageManager || 'npm'
+        `\n📦 Run "cd ${projectName} && ${
+          answers.packageManager || 'npm'
         } install" to get started.`,
       ),
     );

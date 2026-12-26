@@ -406,4 +406,62 @@ describe('ServerlessAdapter', () => {
     expect(response.status).toBe(200);
     expect((await response.json()).data).toEqual({ guarded: true });
   });
+
+  it('streams Web ReadableStream responses and handles binary Uint8Array bodies without Node globals', async () => {
+    const app = new Axiomify();
+    app.route({
+      method: 'POST',
+      path: '/echo-bin',
+      handler: async (req, res) => {
+        expect(req.body).toBeInstanceOf(Uint8Array);
+        const bytes = req.body as Uint8Array;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(bytes);
+            controller.close();
+          },
+        });
+        res.stream(stream as any, 'application/octet-stream');
+      },
+    });
+
+    const adapter = new ServerlessAdapter(app);
+    const payload = new Uint8Array([1, 2, 3, 4]);
+    const response = await adapter.handle(
+      new Request('http://localhost/echo-bin', {
+        method: 'POST',
+        headers: { 'content-type': 'application/octet-stream' },
+        body: payload,
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    const out = new Uint8Array(await response.arrayBuffer());
+    expect(Array.from(out)).toEqual([1, 2, 3, 4]);
+  });
+
+  it('streams async-iterable SSE via res.sse() and closes the stream on completion', async () => {
+    const app = new Axiomify();
+    app.route({
+      method: 'GET',
+      path: '/sse-async',
+      handler: async (_req, res) => {
+        async function* events() {
+          yield { data: { n: 1 }, event: 'tick', id: '1' };
+          yield { data: 'done', id: '2' };
+        }
+        await res.sse!(events());
+      },
+    });
+
+    const adapter = new ServerlessAdapter(app);
+    const response = await adapter.handle(
+      new Request('http://localhost/sse-async'),
+    );
+    expect(response.headers.get('content-type')).toBe('text/event-stream');
+    const text = await response.text();
+    expect(text).toBe(
+      'id: 1\nevent: tick\ndata: {"n":1}\n\nid: 2\ndata: done\n\n',
+    );
+  });
 });

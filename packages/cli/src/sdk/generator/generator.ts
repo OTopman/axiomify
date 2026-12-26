@@ -11,6 +11,8 @@ export interface GeneratorOptions {
   outputDir: string;
   version?: string;
   runtime?: boolean; // Whether to emit runtime dependencies (mostly for TS)
+  /** Target Zod version range for generated TypeScript SDKs. Defaults to '^4.0.0'. */
+  zodVersion?: string;
 }
 
 export interface GeneratedFile {

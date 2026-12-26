@@ -9,6 +9,7 @@ export interface RetryConfig {
 export interface RetryExecutionContext {
   method?: string;
   headers?: Headers | Record<string, string>;
+  signal?: AbortSignal;
 }
 
 const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'PUT', 'DELETE']);
@@ -35,6 +36,37 @@ function hasIdempotencyKey(
   return false;
 }
 
+function createAbortError(signal?: AbortSignal): Error {
+  if (signal?.reason instanceof Error) return signal.reason;
+  const err = new Error(
+    typeof signal?.reason === 'string'
+      ? signal.reason
+      : 'The operation was aborted',
+  );
+  err.name = 'AbortError';
+  return err;
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  if (signal.aborted) {
+    return Promise.reject(createAbortError(signal));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError(signal));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export async function withRetry<T>(
   requestFn: () => Promise<T>,
   config: Partial<RetryConfig> = {},
@@ -47,13 +79,22 @@ export async function withRetry<T>(
     mergedConfig.retryNonIdempotent === true ||
     IDEMPOTENT_METHODS.has(method) ||
     hasIdempotencyKey(context?.headers);
+  const signal = context?.signal;
 
   let attempts = 0;
 
   while (true) {
+    if (signal?.aborted) {
+      throw createAbortError(signal);
+    }
     try {
       return await requestFn();
     } catch (err: any) {
+      // Never retry when the caller's AbortSignal cancelled the request.
+      if (signal?.aborted) {
+        throw err;
+      }
+
       attempts++;
       if (!canRetryMethod || attempts > mergedConfig.maxRetries) {
         throw err;
@@ -71,7 +112,7 @@ export async function withRetry<T>(
       );
       const jitter = Math.random() * delay;
 
-      await new Promise((resolve) => setTimeout(resolve, jitter));
+      await sleepWithAbort(jitter, signal);
     }
   }
 }

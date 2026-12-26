@@ -1,7 +1,7 @@
 {
   "name": "@axiomify/openapi",
-  "version": "7.2.0",
-  "description": "OpenAPI 3.0.3 generator + Swagger UI for Axiomify — Zod-v4-native via `z.toJSONSchema()`, 100% Operation Object coverage.",
+  "version": "7.3.0",
+  "description": "OpenAPI 3.1.0 generator + Swagger UI for Axiomify — Zod-v4-native via `z.toJSONSchema()`, 100% Operation Object coverage.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "module": "./dist/index.mjs",
@@ -23,7 +23,7 @@
     "zod": ">=3.20 <5"
   },
   "dependencies": {
-    "@axiomify/core": "^7.2.0",
+    "@axiomify/core": "^7.3.0",
     "zod-to-json-schema": "3.25.2"
   },
   "keywords": [

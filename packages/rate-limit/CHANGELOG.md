@@ -1,5 +1,12 @@
 # @axiomify/rate-limit
 
+## 7.3.0
+
+### Patch Changes
+
+- Updated dependencies
+  - @axiomify/core@7.3.0
+
 ## 7.2.0
 
 ### Minor Changes

@@ -196,4 +196,47 @@ describe('NativeResponse.header() — header injection prevention', () => {
       'event: msg\ndata: a\ndata: b\ndata: c\n\n',
     );
   });
+
+  it('supports Helmet fast-path with zero Object.defineProperty, late header stripping, and handler overrides', async () => {
+    const { res, fakeRes } = await makeResponse();
+    const defineSpy = vi.spyOn(Object, 'defineProperty');
+
+    const staticTuples = [
+      ['x-content-type-options', 'X-Content-Type-Options', 'nosniff'],
+      ['x-frame-options', 'X-Frame-Options', 'DENY'],
+    ] as const;
+    const staticMap = Object.assign(Object.create(null), {
+      'x-content-type-options': 'nosniff',
+      'x-frame-options': 'DENY',
+    });
+    const blocked = new Set(['server', 'x-powered-by']);
+
+    res._applyHelmetFast(staticTuples, staticMap, blocked);
+    // Handler tries to leak Server & X-Powered-By and override X-Frame-Options
+    res.header('Server', 'LeakedServer');
+    res.header('X-Powered-By', 'LeakedFramework');
+    res.header('X-Frame-Options', 'SAMEORIGIN');
+    expect(res.getHeader('X-Content-Type-Options')).toBe('nosniff');
+    expect(res.getHeader('X-Frame-Options')).toBe('SAMEORIGIN');
+
+    res.send({ ok: true });
+
+    const defineOnRes = defineSpy.mock.calls.filter(([t]) => t === res);
+    defineSpy.mockRestore();
+    expect(defineOnRes).toHaveLength(0);
+
+    const written = fakeRes.writeHeader.mock.calls.map(
+      ([k, v]: [string, string]) => [k.toLowerCase(), v],
+    );
+    expect(written).toContainEqual(['x-content-type-options', 'nosniff']);
+    expect(written).toContainEqual(['x-frame-options', 'SAMEORIGIN']);
+    expect(
+      written.filter(([k]: [string]) => k === 'x-frame-options'),
+    ).toHaveLength(1);
+    expect(written.find(([k]: [string]) => k === 'server')).toBeUndefined();
+    expect(
+      written.find(([k]: [string]) => k === 'x-powered-by'),
+    ).toBeUndefined();
+    expect(res.getHeader('Server')).toBeUndefined();
+  });
 });

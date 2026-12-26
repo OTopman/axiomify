@@ -192,6 +192,87 @@ export function parseBodyBuffer(raw: Buffer, contentType: string): unknown {
 }
 
 /**
+ * Callback-based zero-Promise body reader for the hot POST/PUT/PATCH path.
+ *
+ * Single-chunk JSON/form payloads (99%+ of API traffic) decode directly from
+ * uWS's live `ArrayBuffer` inside the synchronous `onData` callback without
+ * allocating a Promise, a `chunks[]` array, or an intermediate `ab.slice(0)`
+ * buffer copy — while still enforcing `maxSize` BEFORE decoding.
+ *
+ * Multi-chunk and binary bodies copy each chunk immediately via `ab.slice(0)`
+ * because uWS reuses the backing memory once `onData` returns.
+ */
+export function readAndParseBodyCallback(
+  res: UWSResponse,
+  maxSize: number,
+  contentType: string,
+  isAborted: () => boolean,
+  onDone: (body: unknown, rawBuf?: Buffer, rawStr?: string) => void,
+  onTooLarge: () => void,
+): void {
+  const isJson = contentType.includes('application/json');
+  const isForm =
+    !isJson && contentType.includes('application/x-www-form-urlencoded');
+
+  let chunks: Buffer[] | null = null;
+  let totalSize = 0;
+  let settled = false;
+
+  res.onData((ab: ArrayBuffer, isLast: boolean) => {
+    if (settled || isAborted()) return;
+
+    const len = ab.byteLength;
+    totalSize += len;
+
+    if (totalSize > maxSize) {
+      settled = true;
+      onTooLarge();
+      return;
+    }
+
+    // Fast path: entire body arrived in a single chunk (common case for JSON/form).
+    if (isLast && chunks === null) {
+      settled = true;
+      if (isJson) {
+        if (len === 0) {
+          onDone(undefined, undefined, '');
+          return;
+        }
+        const str = Buffer.from(ab).toString('utf8');
+        let parsed: unknown;
+        try {
+          parsed = _simdParse !== null ? _simdParse(str) : JSON.parse(str);
+        } catch {
+          parsed = undefined;
+        }
+        onDone(parsed, undefined, str);
+        return;
+      }
+      if (isForm) {
+        const str = len === 0 ? '' : Buffer.from(ab).toString('utf8');
+        onDone(fastParseQuery(str), undefined, str);
+        return;
+      }
+      // Binary / unknown content-type: MUST copy because uWS reuses `ab` after return.
+      const buf = len === 0 ? Buffer.alloc(0) : Buffer.from(ab.slice(0));
+      onDone(buf, buf);
+      return;
+    }
+
+    // Multi-chunk path: copy chunk before uWS reuses the ArrayBuffer.
+    const copy = Buffer.from(ab.slice(0));
+    if (chunks === null) chunks = [copy];
+    else chunks.push(copy);
+
+    if (isLast) {
+      settled = true;
+      const raw = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+      onDone(parseBodyBuffer(raw, contentType), raw);
+    }
+  });
+}
+
+/**
  * Direct access to the simdjson parser (or null if unavailable). Exposed so
  * the WebSocket message handler can use the same fast path as HTTP bodies.
  * @internal

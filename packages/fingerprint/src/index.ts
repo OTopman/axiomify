@@ -85,8 +85,8 @@ export interface FingerprintOptions {
    * @default true
    */
   statefulCookie?:
-  | boolean
-  | { name?: string; maxAge?: number; secret?: string; secure?: boolean };
+    | boolean
+    | { name?: string; maxAge?: number; secret?: string; secure?: boolean };
 
   /**
    * Secret key used to HMAC-sign the stateful fingerprint cookie (`ax_fp_id`).
@@ -239,7 +239,7 @@ export function useFingerprint(
   ) {
     console.warn(
       '[@axiomify/fingerprint] No cookieSecret provided; using an ephemeral process secret. ' +
-      'Fingerprint cookies will not survive server restarts.',
+        'Fingerprint cookies will not survive server restarts.',
     );
   }
   const hmacSecret = secretOption || randomBytes(32).toString('hex');
@@ -279,7 +279,7 @@ export function useFingerprint(
           forwardedProto === 'https' || process.env.NODE_ENV === 'production';
         const secure =
           typeof statefulCookie === 'object' &&
-            statefulCookie.secure !== undefined
+          statefulCookie.secure !== undefined
             ? statefulCookie.secure
             : isHttps;
         const cookieOpts = {

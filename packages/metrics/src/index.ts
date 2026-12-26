@@ -22,6 +22,25 @@ export interface MetricsOptions {
    * Explicitly allow public metrics in production. Defaults to false.
    */
   allowPublicInProduction?: boolean;
+  /**
+   * Histogram bucket upper bounds (in seconds) for `http_request_duration_seconds`.
+   * Defaults to Prometheus standard HTTP latency buckets:
+   * `[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10]`.
+   */
+  buckets?: number[];
+  /**
+   * Maximum distinct HTTP label series retained in memory before aggregating
+   * new label combinations under `route="__overflow__"`. Protects against
+   * high-cardinality label OOM attacks.
+   * @default 5000
+   */
+  maxSeries?: number;
+  /**
+   * Maximum distinct WebSocket rooms emitted in `/metrics` before aggregating
+   * excess rooms under `room="__overflow__"`.
+   * @default 1000
+   */
+  maxWsRooms?: number;
 }
 
 function ipv4ToInt(ip: string): number | null {
@@ -141,6 +160,19 @@ function escapeLabelValue(value: string): string {
 }
 
 const UNMATCHED_ROUTE_LABEL = '__unmatched__';
+const OVERFLOW_LABEL = '__overflow__';
+const DEFAULT_HISTOGRAM_BUCKETS = [
+  0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10,
+];
+const DEFAULT_MAX_SERIES = 5_000;
+const DEFAULT_MAX_WS_ROOMS = 1_000;
+
+interface HistogramEntry {
+  buckets: number[];
+  sum: number;
+  count: number;
+}
+
 const tokenMatches = (supplied: string | undefined, expected: string) => {
   if (typeof supplied !== 'string') return false;
   const a = createHash('sha256').update(supplied, 'utf8').digest();
@@ -162,10 +194,43 @@ export function useMetrics(app: Axiomify, options: MetricsOptions = {}): void {
     ? buildAllowlistMatchers(options.allowlist)
     : null;
 
+  const sortedBuckets = Array.from(
+    new Set(
+      (options.buckets && options.buckets.length > 0
+        ? options.buckets
+        : DEFAULT_HISTOGRAM_BUCKETS
+      ).filter((b) => Number.isFinite(b) && b > 0),
+    ),
+  ).sort((a, b) => a - b);
+
+  const maxSeries =
+    typeof options.maxSeries === 'number' &&
+    Number.isFinite(options.maxSeries) &&
+    options.maxSeries >= 1
+      ? Math.floor(options.maxSeries)
+      : DEFAULT_MAX_SERIES;
+
+  const maxWsRooms =
+    typeof options.maxWsRooms === 'number' &&
+    Number.isFinite(options.maxWsRooms) &&
+    options.maxWsRooms >= 1
+      ? Math.floor(options.maxWsRooms)
+      : DEFAULT_MAX_WS_ROOMS;
+
   const stats = {
     requestsTotal: new Map<string, number>(),
     durationTotal: new Map<string, number>(),
+    histograms: new Map<string, HistogramEntry>(),
   };
+
+  const makeLabel = (
+    method: string,
+    routeLabel: string,
+    status: number | string,
+  ): string =>
+    `method="${escapeLabelValue(method)}",` +
+    `route="${escapeLabelValue(routeLabel)}",` +
+    `status="${escapeLabelValue(String(status))}"`;
 
   const record = (
     req: AxiomifyRequest,
@@ -174,20 +239,41 @@ export function useMetrics(app: Axiomify, options: MetricsOptions = {}): void {
   ) => {
     if (req.path === metricsPath) return;
 
-    const label =
-      `method="${escapeLabelValue(req.method)}",` +
-      `route="${escapeLabelValue(routeLabel)}",` +
-      `status="${escapeLabelValue(String(status))}"`;
+    let label = makeLabel(req.method, routeLabel, status);
+    if (
+      !stats.requestsTotal.has(label) &&
+      stats.requestsTotal.size >= maxSeries
+    ) {
+      label = makeLabel(req.method, OVERFLOW_LABEL, status);
+    }
 
     const durationMs = req.state.startTime
       ? Number(process.hrtime.bigint() - req.state.startTime) / 1_000_000
       : 0;
+    const durationSec = durationMs / 1000;
 
     stats.requestsTotal.set(label, (stats.requestsTotal.get(label) ?? 0) + 1);
     stats.durationTotal.set(
       label,
       (stats.durationTotal.get(label) ?? 0) + durationMs,
     );
+
+    let hist = stats.histograms.get(label);
+    if (!hist) {
+      hist = {
+        buckets: new Array<number>(sortedBuckets.length).fill(0),
+        sum: 0,
+        count: 0,
+      };
+      stats.histograms.set(label, hist);
+    }
+    for (let i = 0; i < sortedBuckets.length; i++) {
+      if (durationSec <= sortedBuckets[i]) {
+        hist.buckets[i] += 1;
+      }
+    }
+    hist.sum += durationSec;
+    hist.count += 1;
   };
 
   app.addHook('onRequest', (req: AxiomifyRequest) => {
@@ -233,6 +319,7 @@ export function useMetrics(app: Axiomify, options: MetricsOptions = {}): void {
   app.route({
     method: 'GET',
     path: metricsPath,
+    schema: { openapi: false, summary: 'Prometheus metrics' },
     handler: async (req, res) => {
       if (options.requireToken) {
         const token = req.headers['x-metrics-token'];
@@ -280,6 +367,18 @@ export function useMetrics(app: Axiomify, options: MetricsOptions = {}): void {
         output += `http_request_duration_ms{${label}} ${duration.toFixed(3)}\n`;
       }
 
+      output +=
+        '\n# HELP http_request_duration_seconds HTTP request duration in seconds.\n';
+      output += '# TYPE http_request_duration_seconds histogram\n';
+      for (const [label, hist] of stats.histograms.entries()) {
+        for (let i = 0; i < sortedBuckets.length; i++) {
+          output += `http_request_duration_seconds_bucket{${label},le="${sortedBuckets[i]}"} ${hist.buckets[i]}\n`;
+        }
+        output += `http_request_duration_seconds_bucket{${label},le="+Inf"} ${hist.count}\n`;
+        output += `http_request_duration_seconds_sum{${label}} ${hist.sum.toFixed(6)}\n`;
+        output += `http_request_duration_seconds_count{${label}} ${hist.count}\n`;
+      }
+
       if (options.wsManager) {
         const wsStats = options.wsManager.getStats() as any;
         output += '\n# HELP ws_connected_clients WebSocket clients\n';
@@ -302,9 +401,21 @@ export function useMetrics(app: Axiomify, options: MetricsOptions = {}): void {
         if (wsStats.rooms) {
           output += '\n# HELP ws_room_clients WebSocket room client count\n';
           output += '# TYPE ws_room_clients gauge\n';
+          let emittedRooms = 0;
+          let overflowCount = 0;
+          let hasOverflow = false;
           for (const [roomName, count] of Object.entries(wsStats.rooms)) {
-            const safeRoom = escapeLabelValue(roomName);
-            output += `ws_room_clients{room="${safeRoom}"} ${count}\n`;
+            if (emittedRooms < maxWsRooms) {
+              const safeRoom = escapeLabelValue(roomName);
+              output += `ws_room_clients{room="${safeRoom}"} ${count}\n`;
+              emittedRooms++;
+            } else {
+              overflowCount += Number(count) || 0;
+              hasOverflow = true;
+            }
+          }
+          if (hasOverflow) {
+            output += `ws_room_clients{room="${OVERFLOW_LABEL}"} ${overflowCount}\n`;
           }
         }
       }

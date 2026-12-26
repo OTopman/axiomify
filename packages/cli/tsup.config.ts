@@ -14,5 +14,4 @@ export default defineConfig({
   // commands that inspect user applications. Consumers already install core
   // as a normal dependency, so duplicating it provides no runtime benefit.
   external: [/^@axiomify\//, 'uWebSockets.js'],
-  noExternal: ['commander'],
 });

@@ -2,6 +2,8 @@ export interface SseOptions {
   headers?: Record<string, string>;
   maxRetries?: number;
   baseDelayMs?: number;
+  /** Custom `fetch` implementation (avoids relying on `globalThis.fetch`). */
+  fetch?: typeof fetch;
   onOpen?: () => void;
   onMessage?: (event: string, data: string) => void;
   onError?: (err: any) => void;
@@ -41,7 +43,8 @@ export class SseClient {
       const signal = this.abortController.signal;
 
       try {
-        const response = await fetch(this.url, {
+        const fetchImpl = this.options.fetch ?? globalThis.fetch;
+        const response = await fetchImpl(this.url, {
           headers: {
             Accept: 'text/event-stream',
             ...(this.options.headers || {}),

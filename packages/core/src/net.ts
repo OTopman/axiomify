@@ -30,10 +30,30 @@ export function assertSafeSseEventName(event: string): string {
 
 /**
  * Formats a single Server-Sent Events (SSE) frame with strict field-framing
- * and CR/LF/NUL rejection on the `event:` field name.
+ * and CR/LF/NUL rejection on the `event:` and `id:` fields.
  */
-export function formatSseFrame(data: unknown, event?: string): string {
+export function formatSseFrame(
+  data: unknown,
+  event?: string,
+  meta?: { id?: string; retry?: number },
+): string {
   const parts: string[] = [];
+  if (meta?.id !== undefined) {
+    if (HEADER_INJECTION_PATTERN.test(meta.id)) {
+      throw new Error(
+        '[@axiomify/core] SSE id field rejected CR/LF/NUL (frame injection prevention).',
+      );
+    }
+    parts.push('id: ', meta.id, '\n');
+  }
+  if (meta?.retry !== undefined) {
+    if (!Number.isInteger(meta.retry) || meta.retry < 0) {
+      throw new Error(
+        '[@axiomify/core] SSE retry field must be a non-negative integer.',
+      );
+    }
+    parts.push('retry: ', String(meta.retry), '\n');
+  }
   if (event) {
     assertSafeSseEventName(event);
     parts.push('event: ', event, '\n');
@@ -46,6 +66,89 @@ export function formatSseFrame(data: unknown, event?: string): string {
   }
   parts.push('\n');
   return parts.join('');
+}
+
+/**
+ * Pumps an `AsyncIterable<SseEvent>` through an SSE-capable `AxiomifyResponse`
+ * (`sseInit` + `sseSend`), automatically stopping iteration and invoking
+ * `iterator.return?.()` when the client disconnects (`signal` aborts or
+ * `res.aborted` becomes true).
+ */
+export async function streamSseAsyncIterable(
+  res: {
+    sseInit?(heartbeatMs?: number): void;
+    sseSend?(
+      data: unknown,
+      event?: string,
+      meta?: { id?: string; retry?: number },
+    ): void;
+    aborted?: boolean;
+  },
+  source: AsyncIterable<{
+    data: unknown;
+    event?: string;
+    id?: string;
+    retry?: number;
+  }>,
+  options?: { heartbeatMs?: number },
+  signal?: AbortSignal,
+): Promise<void> {
+  if (typeof res.sseInit !== 'function' || typeof res.sseSend !== 'function') {
+    throw new Error(
+      '[Axiomify] The active adapter does not implement SSE responses.',
+    );
+  }
+  if (signal?.aborted || res.aborted) return;
+
+  res.sseInit(options?.heartbeatMs);
+
+  const iterator = source[Symbol.asyncIterator]();
+  let aborted = Boolean(signal?.aborted || res.aborted);
+  let abortResolve: (() => void) | null = null;
+  const abortPromise = signal
+    ? new Promise<'__aborted__'>((resolve) => {
+        if (signal.aborted) {
+          resolve('__aborted__');
+          return;
+        }
+        abortResolve = () => {
+          aborted = true;
+          resolve('__aborted__');
+        };
+        signal.addEventListener('abort', abortResolve, { once: true });
+      })
+    : null;
+
+  let finishedNormally = false;
+  try {
+    while (!aborted && !res.aborted) {
+      const step = abortPromise
+        ? await Promise.race([iterator.next(), abortPromise])
+        : await iterator.next();
+      if (step === '__aborted__' || aborted || res.aborted) break;
+      if (step.done) {
+        finishedNormally = true;
+        break;
+      }
+      const item = step.value;
+      const meta =
+        item.id !== undefined || item.retry !== undefined
+          ? { id: item.id, retry: item.retry }
+          : undefined;
+      res.sseSend(item.data, item.event, meta);
+    }
+  } finally {
+    if (abortResolve && signal) {
+      signal.removeEventListener('abort', abortResolve);
+    }
+    if (!finishedNormally && typeof iterator.return === 'function') {
+      try {
+        await iterator.return();
+      } catch {
+        // Ignore cleanup errors on aborted generators.
+      }
+    }
+  }
 }
 
 // RFC 9110 §5.6.2 token characters (safe in headers, logs, and correlation IDs).

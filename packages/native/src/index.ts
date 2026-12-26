@@ -12,6 +12,7 @@ import {
   resolveClientIp,
 } from '@axiomify/core';
 import cluster, { Worker } from 'node:cluster';
+import { lstatSync, unlinkSync } from 'node:fs';
 import { cpus } from 'node:os';
 import { Readable } from 'node:stream';
 import { availableParallelism } from 'os';
@@ -25,9 +26,8 @@ import uWS from 'uWebSockets.js';
 
 import {
   getSimdParse,
-  parseBodyBuffer,
   pipeUwsBodyToStream,
-  readBody,
+  readAndParseBodyCallback,
 } from './body';
 import { buildErrorCache, ErrorCache, statusLine } from './error-cache';
 import { collectHeaders } from './headers';
@@ -113,8 +113,14 @@ export interface NativeAdapterTlsOptions {
 }
 
 export interface NativeAdapterOptions {
-  /** Listening port. @default 3000 */
+  /** Listening port. Mutually exclusive with `socketPath`. @default 3000 */
   port?: number;
+  /**
+   * Optional Unix domain socket path (e.g. `'/tmp/axiomify.sock'`).
+   * Mutually exclusive with `port`. Stale socket files are unlinked safely
+   * before binding and removed on `close()`.
+   */
+  socketPath?: string;
   /** Optional SSL/TLS configuration to run as an HTTPS server. */
   tls?: NativeAdapterTlsOptions;
   /**
@@ -194,6 +200,7 @@ export interface NativeAdapterOptions {
 export class NativeAdapter {
   private readonly _app: Axiomify;
   private readonly _port: number;
+  private readonly _socketPath?: string;
   private readonly _server: TemplatedApp;
   private readonly _maxBodySize: number;
   private readonly _trustProxy: boolean;
@@ -218,8 +225,25 @@ export class NativeAdapter {
   private readonly _lockToken: AdapterLockToken = ADAPTER_LOCK_TOKEN;
 
   constructor(app: Axiomify, options: NativeAdapterOptions = {}) {
+    if (options.socketPath !== undefined && options.port !== undefined) {
+      throw new AxiomifyError(
+        '[Axiomify/native] Configure either `port` or `socketPath`, not both.',
+      );
+    }
+    if (options.socketPath !== undefined) {
+      if (
+        typeof options.socketPath !== 'string' ||
+        options.socketPath.trim().length === 0 ||
+        options.socketPath.includes('\0')
+      ) {
+        throw new AxiomifyError(
+          '[Axiomify/native] `socketPath` must be a non-empty path without NUL bytes.',
+        );
+      }
+    }
     this._app = app;
     this._app.lockRoutes(ADAPTER_LOCK_TOKEN, '@axiomify/native');
+    this._socketPath = options.socketPath;
     this._port = options.port ?? 3000;
     (this._app as any)._adapter = this;
     (this._app as any)._adapterPort = this._port;
@@ -438,61 +462,273 @@ export class NativeAdapter {
   ) {
     const adapter = this; // captured for inflight tracking
     const app = this._app;
+    const lockToken = this._lockToken;
     const maxBodySize = this._maxBodySize;
-    const trustProxy = this._trustProxy;
     const serialize = this._serialize; // captured once per route, not per request
     const errorCache = this._errorCache; // captured per-route, scoped to this adapter
     const cached413 = errorCache.cached413;
     const method = route.method;
+    const routePath = route.path;
+    const paramCount = paramKeys.length;
+    const isStaticExactPath = paramCount === 0 && !routePath.includes('*');
+    const requestTimeout = this._requestTimeout;
+    const compiledState = compiledStates.get(route);
+    const ipExtractor = (
+      r: UWSResponse,
+      h?: Record<string, string | string[]>,
+    ) => adapter._extractIp(r, h);
     const needsBody =
       method === 'POST' ||
       method === 'PUT' ||
       method === 'PATCH' ||
       method === 'DELETE';
 
+    const handleAsyncFailure = (
+      err: unknown,
+      isAborted: () => boolean,
+      axiomifyRes: NativeResponse,
+    ) => {
+      if (!isAborted() && !axiomifyRes.headersSent) {
+        try {
+          const anyErr = err as Record<string, unknown>;
+          const errStatus =
+            typeof anyErr.statusCode === 'number'
+              ? anyErr.statusCode
+              : typeof anyErr.status === 'number'
+                ? anyErr.status
+                : 500;
+          const errMsg =
+            process.env.NODE_ENV === 'production' && errStatus >= 500
+              ? 'Internal Server Error'
+              : typeof anyErr.message === 'string'
+                ? anyErr.message
+                : 'Internal Server Error';
+          axiomifyRes.status(errStatus).send(null, errMsg);
+        } catch {
+          // Response already aborted between the check and the send call.
+        }
+      }
+    };
+
+    const decrementInflight = () => {
+      adapter._inflight--;
+      if (adapter._inflight === 0 && adapter._drainResolvers.length > 0) {
+        const resolvers = adapter._drainResolvers;
+        adapter._drainResolvers = [];
+        for (let i = 0; i < resolvers.length; i++) resolvers[i]();
+      }
+    };
+
+    // -----------------------------------------------------------------------
+    // Fast path for body-less HTTP methods (GET / HEAD / OPTIONS)
+    // -----------------------------------------------------------------------
+    if (!needsBody) {
+      return (res: UWSResponse, req: UWSRequest): void => {
+        let params: Record<string, string> | undefined;
+        if (paramCount > 0) {
+          params = Object.create(null);
+          for (let i = 0; i < paramCount; i++) {
+            const val = req.getParameter(i);
+            if (val !== '') params![paramKeys[i]] = val;
+          }
+        }
+
+        const url = isStaticExactPath ? routePath : req.getUrl();
+
+        const axiomifyReq = new NativeRequest(
+          method,
+          url,
+          null,
+          null,
+          null,
+          undefined,
+          params,
+          req,
+          res,
+          ipExtractor,
+        );
+
+        let aborted = false;
+        let timeoutTimer: NodeJS.Timeout | null = null;
+
+        const axiomifyRes = new NativeResponse(
+          res,
+          app,
+          axiomifyReq,
+          method,
+          serialize,
+          errorCache,
+          requestTimeout > 0
+            ? () => {
+                if (timeoutTimer !== null) {
+                  clearTimeout(timeoutTimer);
+                  timeoutTimer = null;
+                }
+              }
+            : undefined,
+        );
+
+        if (requestTimeout > 0) {
+          timeoutTimer = setTimeout(() => {
+            if (!aborted && !axiomifyRes.headersSent) {
+              aborted = true;
+              axiomifyReq.onAbort();
+              axiomifyRes
+                .status(504)
+                .sendRaw(errorCache.cached504.body, 'application/json');
+              axiomifyRes.aborted = true;
+            }
+          }, requestTimeout);
+        }
+
+        // If onClose hooks are registered, materialize IP before res.end()
+        // closes the socket handle.
+        if (app.hooks.hooks.onClose.length > 0) {
+          void axiomifyReq.ip;
+        }
+
+        // Execute synchronously inside uWS's auto-corked `onHttp` callback.
+        axiomifyRes._inSyncCallback = true;
+        let ret: void | Promise<void>;
+        try {
+          ret = app.handleMatchedRouteSync(
+            lockToken,
+            axiomifyReq,
+            axiomifyRes,
+            route,
+            params,
+            compiledState,
+          );
+        } catch (err) {
+          axiomifyRes._inSyncCallback = false;
+          handleAsyncFailure(err, () => aborted, axiomifyRes);
+          if (timeoutTimer !== null) {
+            clearTimeout(timeoutTimer);
+            timeoutTimer = null;
+          }
+          axiomifyReq.detachSyncHandles();
+          return;
+        }
+        axiomifyRes._inSyncCallback = false;
+
+        // Completed synchronously and already ended (NOT streaming/SSE) — zero
+        // Promise, zero onAborted closure, zero eager headers/IP/Readable/Proxy!
+        const responseEnded =
+          axiomifyRes.headersSent && !axiomifyRes.isStreaming;
+        if (ret === undefined && responseEnded) {
+          if (timeoutTimer !== null) {
+            clearTimeout(timeoutTimer);
+            timeoutTimer = null;
+          }
+          axiomifyReq.detachSyncHandles();
+          return;
+        }
+
+        // Request outlives the synchronous uWS callback (async hook/handler,
+        // streaming/SSE response, or deferred response): snapshot stack-allocated
+        // uWS HttpRequest headers (and IP if response has not already ended)
+        // NOW before returning to the event loop, and register the mandatory
+        // uWS abort handler whenever the response socket is still open.
+        axiomifyReq.materializeBeforeAsync(responseEnded);
+        if (!responseEnded) {
+          res.onAborted(() => {
+            aborted = true;
+            axiomifyReq.onAbort();
+            axiomifyRes.aborted = true;
+            if (timeoutTimer !== null) {
+              clearTimeout(timeoutTimer);
+              timeoutTimer = null;
+            }
+          });
+        }
+
+        if (ret !== undefined) {
+          adapter._inflight++;
+          ret
+            .catch((err: unknown) => {
+              handleAsyncFailure(err, () => aborted, axiomifyRes);
+            })
+            .finally(() => {
+              if (timeoutTimer !== null) {
+                clearTimeout(timeoutTimer);
+                timeoutTimer = null;
+              }
+              decrementInflight();
+            });
+        }
+      };
+    }
+
+    // -----------------------------------------------------------------------
+    // Body-carrying methods (POST / PUT / PATCH / DELETE)
+    // -----------------------------------------------------------------------
     return (res: UWSResponse, req: UWSRequest): void => {
-      // --- SYNCHRONOUS SECTION ---
-      // uWS requires that all synchronous reads from `req` happen in this
-      // callback. The HttpRequest object is ONLY valid until the first `await`.
-      // We capture everything we need before going async.
-
       let aborted = false;
+      let inflightDone = false;
+      let waitingForBody = true;
 
-      // Extract path params by index — O(k) where k = number of params.
-      const params: Record<string, string> = Object.create(null);
-      for (let i = 0; i < paramKeys.length; i++) {
-        const val = req.getParameter(i);
-        if (val !== '') params[paramKeys[i]] = val;
+      let params: Record<string, string> | undefined;
+      if (paramCount > 0) {
+        params = Object.create(null);
+        for (let i = 0; i < paramCount; i++) {
+          const val = req.getParameter(i);
+          if (val !== '') params![paramKeys[i]] = val;
+        }
       }
 
-      // Collect all request headers in one pass. Multi-value headers
-      // (RFC 9110 §5.3) are preserved as arrays.
+      // Headers MUST be materialized before returning to uWS for `onData`.
       const headers = collectHeaders(req);
-
-      const url = req.getUrl();
-      const queryStr = req.getQuery();
+      const url = isStaticExactPath ? routePath : req.getUrl();
+      const queryStr = req.getQuery() || '';
       const ctRaw = headers['content-type'];
       const contentType = (Array.isArray(ctRaw) ? ctRaw[0] : ctRaw) ?? '';
-      const ip = adapter._extractIp(res, headers);
-      const isMultipart = contentType
-        .toLowerCase()
-        .includes('multipart/form-data');
+      const isMultipart =
+        contentType.length >= 19 &&
+        contentType.toLowerCase().includes('multipart/form-data');
 
-      // Construct request and response objects.
       const axiomifyReq = new NativeRequest(
         method,
         url,
-        ip,
+        null,
         headers,
         queryStr,
         undefined,
+        params,
+        null,
+        res,
+        ipExtractor,
       );
-      axiomifyReq.params = params;
-      if (!needsBody) {
-        axiomifyReq.stream.push(null);
-      }
+
       let timeoutTimer: NodeJS.Timeout | null = null;
-      if (adapter._requestTimeout > 0) {
+
+      const finishInflight = () => {
+        if (inflightDone) return;
+        inflightDone = true;
+        if (timeoutTimer !== null) {
+          clearTimeout(timeoutTimer);
+          timeoutTimer = null;
+        }
+        decrementInflight();
+      };
+
+      const axiomifyRes = new NativeResponse(
+        res,
+        app,
+        axiomifyReq,
+        method,
+        serialize,
+        errorCache,
+        requestTimeout > 0
+          ? () => {
+              if (timeoutTimer !== null) {
+                clearTimeout(timeoutTimer);
+                timeoutTimer = null;
+              }
+            }
+          : undefined,
+      );
+
+      if (requestTimeout > 0) {
         timeoutTimer = setTimeout(() => {
           if (!aborted && !axiomifyRes.headersSent) {
             aborted = true;
@@ -502,157 +738,135 @@ export class NativeAdapter {
               .sendRaw(errorCache.cached504.body, 'application/json');
             axiomifyRes.aborted = true;
           }
-        }, adapter._requestTimeout);
+        }, requestTimeout);
       }
 
-      const axiomifyRes = new NativeResponse(
-        res,
-        app,
-        axiomifyReq,
-        method,
-        serialize,
-        errorCache,
-        () => {
-          if (timeoutTimer) {
-            clearTimeout(timeoutTimer);
-            timeoutTimer = null;
-          }
-        },
-      );
-
       let streamAbort: (() => void) | null = null;
-      // Single unified abort callback — never overwritten by body readers so
-      // mid-handler disconnects always abort signals and streams.
       res.onAborted(() => {
         aborted = true;
         axiomifyReq.onAbort();
         axiomifyRes.aborted = true;
         streamAbort?.();
-        if (timeoutTimer) {
+        if (timeoutTimer !== null) {
           clearTimeout(timeoutTimer);
           timeoutTimer = null;
         }
+        if (waitingForBody) {
+          finishInflight();
+        }
       });
 
-      // --- ASYNC SECTION ---
       adapter._inflight++;
-      (async () => {
-        // Body reading for methods that carry a request body.
-        if (needsBody) {
-          if (isMultipart) {
-            let tooLarge = false;
-            const streamCtrl = pipeUwsBodyToStream(
-              res,
-              axiomifyReq.stream,
-              maxBodySize,
-              () => {
-                tooLarge = true;
-                if (!aborted && !axiomifyRes.headersSent) {
-                  aborted = true;
-                  axiomifyRes.aborted = true;
-                  res.cork(() => {
-                    res.writeStatus(cached413.statusLine);
-                    res.writeHeader('Content-Type', 'application/json');
-                    res.end(cached413.body);
-                  });
-                }
-              },
-            );
-            streamAbort = streamCtrl.abort;
-            if (tooLarge || aborted) return;
-          } else {
-            const result = await readBody(
-              res,
-              maxBodySize,
-              () => {
-                aborted = true;
-                axiomifyReq.onAbort();
-              },
-              false,
-            );
 
-            if (result === null) {
-              // Client disconnected mid-body; nothing to do.
-              return;
+      if (isMultipart) {
+        waitingForBody = false;
+        const uploadStream = new Readable({ read() {} });
+        axiomifyReq.stream = uploadStream;
+        let tooLarge = false;
+        const streamCtrl = pipeUwsBodyToStream(
+          res,
+          uploadStream,
+          maxBodySize,
+          () => {
+            tooLarge = true;
+            if (!aborted && !axiomifyRes.headersSent) {
+              aborted = true;
+              axiomifyRes.aborted = true;
+              res.cork(() => {
+                res.writeStatus(cached413.statusLine);
+                res.writeHeader('Content-Type', 'application/json');
+                res.end(cached413.body);
+              });
             }
-
-            if (result.tooLarge) {
-              if (!aborted) {
-                res.cork(() => {
-                  res.writeStatus(cached413.statusLine);
-                  res.writeHeader('Content-Type', 'application/json');
-                  res.end(cached413.body);
-                });
-              }
-              return;
-            }
-
-            (axiomifyReq as unknown as { body: unknown }).body =
-              parseBodyBuffer(result.raw, contentType);
-            axiomifyReq.stream =
-              result.raw.byteLength > 0
-                ? Readable.from([result.raw])
-                : Readable.from([]);
-          }
+          },
+        );
+        streamAbort = streamCtrl.abort;
+        if (tooLarge || aborted) {
+          finishInflight();
+          return;
         }
 
-        if (aborted) return;
-        axiomifyRes.aborted = aborted;
-
-        await app.handleMatchedRoute(
-          adapter._lockToken,
+        const ret = app.handleMatchedRouteSync(
+          lockToken,
           axiomifyReq,
           axiomifyRes,
           route,
           params,
+          compiledState,
         );
-      })()
-        .catch((err: unknown) => {
-          // A .catch() is mandatory on all uWS async handlers. Without it, any
-          // unhandled rejection (handler bug, DB drop, timeout) reaches Node's
-          // 'unhandledRejection' event, which crashes the process in Node 15+.
-          // Instead we try to send a 500 — if the response is already committed
-          // (headersSent) we swallow silently, which is still safe.
-          if (!aborted && !axiomifyRes.headersSent) {
-            try {
-              // Do NOT use axiomifyRes.error(err) — that deprecated method always
-              // sends 500 and does not respect err.statusCode. Inline the same
-              // logic used by RequestDispatcher.handleError so HTTP error status
-              // codes thrown by handlers are preserved.
-              const anyErr = err as Record<string, unknown>;
-              const errStatus =
-                typeof anyErr.statusCode === 'number'
-                  ? anyErr.statusCode
-                  : typeof anyErr.status === 'number'
-                    ? anyErr.status
-                    : 500;
-              const errMsg =
-                process.env.NODE_ENV === 'production' && errStatus >= 500
-                  ? 'Internal Server Error'
-                  : typeof anyErr.message === 'string'
-                    ? anyErr.message
-                    : 'Internal Server Error';
-              axiomifyRes.status(errStatus).send(null, errMsg);
-            } catch {
-              // axiomifyRes.send() itself threw (e.g. already aborted between the
-              // check and the call) — nothing more we can do.
-            }
+        if (ret === undefined) {
+          finishInflight();
+        } else {
+          ret
+            .catch((err: unknown) => {
+              handleAsyncFailure(err, () => aborted, axiomifyRes);
+            })
+            .finally(finishInflight);
+        }
+        return;
+      }
+
+      // Non-multipart POST/PUT/PATCH/DELETE: callback-based zero-Promise body read.
+      readAndParseBodyCallback(
+        res,
+        maxBodySize,
+        contentType,
+        () => aborted,
+        (parsedBody, rawBuf, rawStr) => {
+          waitingForBody = false;
+          if (aborted) {
+            finishInflight();
+            return;
           }
-        })
-        .finally(() => {
-          if (timeoutTimer) {
-            clearTimeout(timeoutTimer);
-            timeoutTimer = null;
+
+          axiomifyReq.body = parsedBody;
+          axiomifyReq._setRawBodyBacking(rawBuf, rawStr);
+          axiomifyRes.aborted = aborted;
+
+          // If onClose hooks are registered, materialize IP before res.end()
+          // closes the socket handle.
+          if (app.hooks.hooks.onClose.length > 0) {
+            void axiomifyReq.ip;
           }
-          // Decrement BEFORE notifying drain resolvers so a resolver that
-          // schedules `process.exit(0)` sees a consistent count.
-          adapter._inflight--;
-          if (adapter._inflight === 0 && adapter._drainResolvers.length > 0) {
-            const resolvers = adapter._drainResolvers;
-            adapter._drainResolvers = [];
-            for (const r of resolvers) r();
+
+          let ret: void | Promise<void>;
+          try {
+            ret = app.handleMatchedRouteSync(
+              lockToken,
+              axiomifyReq,
+              axiomifyRes,
+              route,
+              params,
+              compiledState,
+            );
+          } catch (err) {
+            handleAsyncFailure(err, () => aborted, axiomifyRes);
+            finishInflight();
+            return;
           }
-        });
+
+          if (ret === undefined) {
+            finishInflight();
+          } else {
+            ret
+              .catch((err: unknown) => {
+                handleAsyncFailure(err, () => aborted, axiomifyRes);
+              })
+              .finally(finishInflight);
+          }
+        },
+        () => {
+          waitingForBody = false;
+          if (!aborted) {
+            res.cork(() => {
+              res.writeStatus(cached413.statusLine);
+              res.writeHeader('Content-Type', 'application/json');
+              res.end(cached413.body);
+            });
+          }
+          finishInflight();
+        },
+      );
     };
   }
 
@@ -1007,11 +1221,63 @@ export class NativeAdapter {
     return (this as any)._actualPort ?? this._port;
   }
 
+  public get socketPath(): string | undefined {
+    return this._socketPath;
+  }
+
+  private _unlinkSocketIfExists(): void {
+    if (!this._socketPath) return;
+    try {
+      if (lstatSync(this._socketPath).isSocket()) {
+        unlinkSync(this._socketPath);
+      }
+    } catch {
+      // Socket file absent or already removed.
+    }
+  }
+
   public listen(
     callback?: (port: number) => void,
     onError?: (err: Error) => void,
     portOverride?: number,
   ): void {
+    if (this._socketPath && portOverride === undefined) {
+      this._unlinkSocketIfExists();
+      const unixServer = this._server as TemplatedApp & {
+        listen_unix?: (cb: (token: unknown) => void, path: string) => void;
+      };
+      if (typeof unixServer.listen_unix !== 'function') {
+        const err = new Error(
+          '[Axiomify/native] Installed uWebSockets.js build does not expose listen_unix().',
+        );
+        if (onError) onError(err);
+        else
+          queueMicrotask(() => {
+            throw err;
+          });
+        return;
+      }
+      unixServer.listen_unix((token: unknown) => {
+        if (token) {
+          this._listenSocket = token;
+          this._installCrashGuard();
+          callback?.(0);
+        } else {
+          const err = new Error(
+            `[Axiomify/native] Failed to bind Unix domain socket "${this._socketPath}".`,
+          );
+          if (onError) {
+            onError(err);
+          } else {
+            queueMicrotask(() => {
+              throw err;
+            });
+          }
+        }
+      }, this._socketPath);
+      return;
+    }
+
     const port = portOverride ?? this._port;
     this._server.listen('0.0.0.0', port, (token: unknown) => {
       if (token) {
@@ -1104,6 +1370,11 @@ export class NativeAdapter {
       gracefulTimeoutMs?: number;
     } = {},
   ): void {
+    if (this._socketPath) {
+      throw new AxiomifyError(
+        '[Axiomify/native] listenClustered() does not support Unix domain sockets (`socketPath`). Use `listen()` with a reverse proxy or bind a TCP `port`.',
+      );
+    }
     const gracefulTimeoutMs = opts.gracefulTimeoutMs ?? 10_000;
     const isLinux = process.platform === 'linux';
 
@@ -1361,6 +1632,7 @@ export class NativeAdapter {
       uWS.us_listen_socket_close(this._listenSocket);
       this._listenSocket = null;
     }
+    this._unlinkSocketIfExists();
     if (this._crashGuardInstalled) {
       if (this._exitCleanupFn) {
         process.removeListener('exit', this._exitCleanupFn);

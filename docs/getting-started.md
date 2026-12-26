@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Node.js **22 or 24** (the native adapter ships uWebSockets.js prebuilts for supported even-numbered releases)
+- Node.js **22 or 24** for the native `uWebSockets.js` packages (`@axiomify/native`, `@axiomify/ws`, `@axiomify/socket.io`), matching upstream prebuilt ABI releases. Pure-JavaScript packages (`@axiomify/core`, `@axiomify/serverless`, `@axiomify/cli`, and plugins) support **Node.js 20+**.
 - TypeScript 5+ (the workspace itself uses TypeScript 6.x; either works for consumers)
 
 ## Create a project

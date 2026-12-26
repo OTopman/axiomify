@@ -1,4 +1,5 @@
-import { RequestDispatcher } from './dispatcher';
+import type { CompiledState } from './compiled';
+import { getMatchedRouteForRequest, RequestDispatcher } from './dispatcher';
 import { AxiomifyError } from './errors';
 import {
   ADAPTER_LOCK_TOKEN,
@@ -20,19 +21,29 @@ import type {
   AxiomifyOptions,
   AxiomifyRequest,
   AxiomifyResponse,
+  EncapsulatedPlugin,
   HookType,
+  RegisterPluginOptions,
   RouteDefinition,
   RouteGroup,
   RouteGroupOptions,
   RouteMiddleware,
   RouteSchema,
+  ScopedAxiomify,
   SerializerFn,
   SerializerInput,
   WsRouteDefinition,
 } from './types';
 import { vaultScope } from './vault-proxy-shim';
 
-export type { AppConfigurator, AppContext, AppModule };
+export type {
+  AppConfigurator,
+  AppContext,
+  AppModule,
+  EncapsulatedPlugin,
+  RegisterPluginOptions,
+  ScopedAxiomify,
+};
 
 function joinRoutePath(prefix: string, path: string): string {
   return (prefix + path).replace(/\/+/g, '/').replace(/\/$/, '') || '/';
@@ -78,6 +89,10 @@ function buildPrefixMatcher(prefix: string): RegExp {
 const _REQUEST_ID_PID = process.pid.toString(36);
 let _REQUEST_ID_COUNTER = 0;
 
+function nextProcessRequestId(): string {
+  return `${_REQUEST_ID_PID}-${(++_REQUEST_ID_COUNTER).toString(36)}`;
+}
+
 /**
  * Adapters and in-memory tools occasionally construct request objects rather
  * than receiving one from the native adapter. Keep those legacy request
@@ -85,6 +100,12 @@ let _REQUEST_ID_COUNTER = 0;
  * route handlers can access them.
  */
 function ensureRequestState(req: AxiomifyRequest): void {
+  // Fast-path for adapters (e.g. NativeRequest) whose `state` getter lazily
+  // allocates a RequestStateImpl on first read — avoids eagerly constructing
+  // a Map + Proxy on every request that never touches `req.state`.
+  if ((req as unknown as { _lazyState?: boolean })._lazyState === true) {
+    return;
+  }
   const existing = req.state as any;
   if (
     existing &&
@@ -230,11 +251,30 @@ export class Axiomify {
    */
   public enableRequestId(): this {
     this.addHook('onRequest', (req, res) => {
-      const id = sanitizeRequestId(
-        req.headers?.['x-request-id'],
-        () => `${_REQUEST_ID_PID}-${(++_REQUEST_ID_COUNTER).toString(36)}`,
-      );
-      res.header('X-Request-Id', id);
+      const fastGet = (
+        req as unknown as {
+          getHeaderFast?: (name: string) => string | string[] | undefined;
+        }
+      ).getHeaderFast;
+      const rawId =
+        typeof fastGet === 'function'
+          ? fastGet.call(req, 'x-request-id')
+          : req.headers?.['x-request-id'];
+      const id = sanitizeRequestId(rawId, nextProcessRequestId);
+      const fastSet = (
+        res as unknown as {
+          _setTrustedHeader?: (
+            lowerKey: string,
+            key: string,
+            val: string,
+          ) => void;
+        }
+      )._setTrustedHeader;
+      if (typeof fastSet === 'function') {
+        fastSet.call(res, 'x-request-id', 'X-Request-Id', id);
+      } else {
+        res.header('X-Request-Id', id);
+      }
     });
     return this;
   }
@@ -332,6 +372,273 @@ export class Axiomify {
       this._modules.add(mod.name);
     }
     return this;
+  }
+
+  /**
+   * Register a plugin inside a scoped child container (encapsulated by default).
+   *
+   * - **DI isolation:** When `encapsulate` is `true` (default), `context.provide()`
+   *   registers services visible only to this plugin and its nested children, while
+   *   `context.resolve()` / `scope.resolve()` walks up the parent chain. Set
+   *   `encapsulate: false` to export services and hooks to the parent scope.
+   * - **Hook isolation:** Hooks (`onRequest`, `onPreHandler`, `onPostHandler`,
+   *   `onError`, `onClose`) registered on an encapsulated scope fire ONLY for
+   *   routes belonging to that scope (and its descendants) — never leaking to
+   *   root or sibling scopes.
+   * - **Zero hot-path overhead when unused:** Apps that don't call `register()`
+   *   pay zero runtime cost.
+   */
+  public register(
+    plugin: EncapsulatedPlugin,
+    options: RegisterPluginOptions = {},
+  ): this {
+    this._createRegisteredScope(
+      plugin,
+      options,
+      '',
+      [this._services],
+      [],
+      [],
+      false,
+    );
+    return this;
+  }
+
+  private _createRegisteredScope(
+    plugin: EncapsulatedPlugin,
+    options: RegisterPluginOptions,
+    parentPrefix: string,
+    parentServiceChain: Map<string | symbol, unknown>[],
+    ancestorMembers: WeakSet<object>[],
+    inheritedPlugins: RouteMiddleware[],
+    parentEncapsulated: boolean,
+  ): void {
+    const encapsulate = options.encapsulate !== false;
+    const rawPrefix = options.prefix ?? '';
+    const effectivePrefix = rawPrefix
+      ? joinRoutePath(parentPrefix || '/', rawPrefix)
+      : parentPrefix;
+    const hasExplicitPrefix = effectivePrefix !== '' && effectivePrefix !== '/';
+
+    // Scoped DI container: isolated Map when encapsulated, shared parent Map otherwise.
+    const ownServices = encapsulate
+      ? new Map<string | symbol, unknown>()
+      : parentServiceChain[0];
+    const serviceChain = encapsulate
+      ? [ownServices, ...parentServiceChain]
+      : parentServiceChain;
+
+    // Route membership tracking for exact hook isolation.
+    const members = encapsulate
+      ? new WeakSet<object>()
+      : (ancestorMembers[ancestorMembers.length - 1] ?? null);
+    const allScopes = encapsulate
+      ? [...ancestorMembers, members!]
+      : [...ancestorMembers];
+    const isEffectivelyEncapsulated = encapsulate || parentEncapsulated;
+
+    let prefixMatcher: RegExp | null = null;
+
+    const resolveFromChain = (token: string | symbol): unknown => {
+      for (let i = 0; i < serviceChain.length; i++) {
+        const svc = serviceChain[i].get(token);
+        if (svc !== undefined) return svc;
+      }
+      throw new Error(
+        `[Axiomify] DI Error: Cannot resolve unregistered service "${String(
+          token,
+        )}".`,
+      );
+    };
+
+    const provideInScope = (token: string | symbol, value: unknown): void => {
+      if (this._bootstrapped) {
+        throw new AxiomifyError(
+          'AxiomifyError: DI container is sealed. Services cannot be registered after bootstrap.',
+        );
+      }
+      if (ownServices.has(token)) {
+        throw new AxiomifyError(
+          `AxiomifyError: Service token "${String(token)}" is already registered. Use a unique token.`,
+        );
+      }
+      ownServices.set(token, value);
+    };
+
+    const scopeContext: AppContext = {
+      provide: provideInScope as AppContext['provide'],
+      resolve: resolveFromChain as AppContext['resolve'],
+      vault: {
+        scope<T>(moduleName: string, fn: () => T): T {
+          return vaultScope(moduleName, fn);
+        },
+      },
+    };
+
+    const scopedProxy: ScopedAxiomify = {
+      logger: this._logger,
+      resolve: resolveFromChain as ScopedAxiomify['resolve'],
+      route: <S extends RouteSchema>(def: RouteDefinition<S>) => {
+        const finalDef = {
+          ...def,
+          path: effectivePrefix
+            ? joinRoutePath(effectivePrefix, def.path)
+            : def.path,
+          plugins: mergePlugins(inheritedPlugins, def.plugins),
+        };
+        for (const scope of allScopes) scope.add(finalDef);
+        this.route(finalDef);
+        return scopedProxy;
+      },
+      ws: <S extends RouteSchema, M = any>(def: WsRouteDefinition<S, M>) => {
+        const finalDef = {
+          ...def,
+          path: effectivePrefix
+            ? joinRoutePath(effectivePrefix, def.path)
+            : def.path,
+          plugins: mergePlugins(inheritedPlugins, def.plugins),
+        };
+        for (const scope of allScopes) scope.add(finalDef);
+        this.ws<S, M>(finalDef);
+        return scopedProxy;
+      },
+      group: ((subPrefix, subOptionsOrCallback, subMaybeCallback) => {
+        const subOptions =
+          typeof subOptionsOrCallback === 'function'
+            ? {}
+            : subOptionsOrCallback;
+        const subCallback =
+          typeof subOptionsOrCallback === 'function'
+            ? subOptionsOrCallback
+            : subMaybeCallback;
+        if (!subCallback)
+          throw new Error('A route group callback is required.');
+        this._createGroup(
+          effectivePrefix
+            ? joinRoutePath(effectivePrefix, subPrefix)
+            : subPrefix,
+          { plugins: mergePlugins(inheritedPlugins, subOptions.plugins) },
+          subCallback,
+          allScopes,
+        );
+        return scopedProxy;
+      }) as ScopedAxiomify['group'],
+      addHook: <T extends HookType>(
+        type: T,
+        handler: HookHandlerMap[T],
+      ): ScopedAxiomify => {
+        if (!isEffectivelyEncapsulated || !members) {
+          this.hooks.add(type, handler);
+          return scopedProxy;
+        }
+
+        const scopeSet = members;
+
+        if (type === 'onPreHandler' || type === 'onPostHandler') {
+          const scoped = (
+            req: AxiomifyRequest,
+            res: AxiomifyResponse,
+            match: { route: RouteDefinition; params: Record<string, string> },
+          ) => {
+            if (!scopeSet.has(match.route)) return;
+            return (
+              handler as HookHandlerMap['onPreHandler' | 'onPostHandler']
+            )(req, res, match);
+          };
+          this.hooks.add(type, scoped as HookHandlerMap[T]);
+        } else if (type === 'onRequest') {
+          if (hasExplicitPrefix) {
+            prefixMatcher ??= buildPrefixMatcher(effectivePrefix);
+            const matcher = prefixMatcher;
+            const scoped = (req: AxiomifyRequest, res: AxiomifyResponse) => {
+              if (!matcher.test(req.path)) return;
+              return (handler as HookHandlerMap['onRequest'])(req, res);
+            };
+            this.hooks.add('onRequest', scoped);
+          } else {
+            // Prefix-less encapsulated onRequest: bind strictly to matched
+            // routes in this scope so root and sibling routes are never touched.
+            const scoped = (
+              req: AxiomifyRequest,
+              res: AxiomifyResponse,
+              match: { route: RouteDefinition; params: Record<string, string> },
+            ) => {
+              if (!scopeSet.has(match.route)) return;
+              return (handler as HookHandlerMap['onRequest'])(req, res);
+            };
+            this.hooks.add('onPreHandler', scoped);
+          }
+        } else if (type === 'onError') {
+          if (hasExplicitPrefix) {
+            prefixMatcher ??= buildPrefixMatcher(effectivePrefix);
+          }
+          const matcher = prefixMatcher;
+          const scoped = (
+            err: unknown,
+            req: AxiomifyRequest,
+            res: AxiomifyResponse,
+          ) => {
+            const matched = getMatchedRouteForRequest(req);
+            if (matched) {
+              if (!scopeSet.has(matched)) return;
+            } else if (!matcher || !matcher.test(req.path)) {
+              return;
+            }
+            return (handler as HookHandlerMap['onError'])(err, req, res);
+          };
+          this.hooks.add('onError', scoped);
+        } else {
+          // onClose
+          if (hasExplicitPrefix) {
+            prefixMatcher ??= buildPrefixMatcher(effectivePrefix);
+          }
+          const matcher = prefixMatcher;
+          const scoped = (req: AxiomifyRequest, res: AxiomifyResponse) => {
+            const matched = getMatchedRouteForRequest(req);
+            if (matched) {
+              if (!scopeSet.has(matched)) return;
+            } else if (!matcher || !matcher.test(req.path)) {
+              return;
+            }
+            return (handler as HookHandlerMap['onClose'])(req, res);
+          };
+          this.hooks.add('onClose', scoped);
+        }
+        return scopedProxy;
+      },
+      register: (childPlugin, childOptions = {}) => {
+        this._createRegisteredScope(
+          childPlugin,
+          childOptions,
+          effectivePrefix,
+          serviceChain,
+          allScopes,
+          inheritedPlugins,
+          isEffectivelyEncapsulated,
+        );
+        return scopedProxy;
+      },
+      use: (configurator) => {
+        if (typeof configurator === 'function') {
+          configurator(scopedProxy as unknown as Axiomify, scopeContext);
+          return scopedProxy;
+        }
+        const roots = Array.isArray(configurator)
+          ? configurator
+          : [configurator];
+        const ordered = this._resolveModuleDeps(roots);
+        for (const mod of ordered) {
+          if (this._modules.has(mod.name)) continue;
+          vaultScope(mod.name, () =>
+            mod.register(scopedProxy as unknown as Axiomify, scopeContext),
+          );
+          this._modules.add(mod.name);
+        }
+        return scopedProxy;
+      },
+    };
+
+    plugin(scopedProxy, scopeContext);
   }
 
   /**
@@ -589,6 +896,7 @@ export class Axiomify {
           path: joinRoutePath(prefix, def.path),
           plugins: mergePlugins(scopedPlugins, def.plugins),
         };
+        for (const scope of allScopes) scope.add(finalDef);
         this.ws<S, M>(finalDef);
         return groupProxy;
       },
@@ -755,5 +1063,37 @@ export class Axiomify {
     }
     ensureRequestState(req);
     return this.dispatcher.handleMatchedRoute(req, res, route, params);
+  }
+
+  /**
+   * Synchronous-first variant of {@link handleMatchedRoute} for pre-routed
+   * adapters. Returns `undefined` synchronously when all hooks and handlers
+   * complete synchronously, avoiding Promise/microtask allocations on hot
+   * paths.
+   *
+   * @internal Adapter-only API.
+   */
+  public handleMatchedRouteSync(
+    token: AdapterCapability,
+    req: AxiomifyRequest,
+    res: AxiomifyResponse,
+    route: RouteDefinition,
+    params: Record<string, string> | undefined,
+    compiledState?: CompiledState,
+  ): void | Promise<void> {
+    if (token !== ADAPTER_LOCK_TOKEN) {
+      throw new Error(
+        '[Axiomify] handleMatchedRouteSync() requires the ADAPTER_LOCK_TOKEN from @axiomify/core. ' +
+          'This API is reserved for adapter packages.',
+      );
+    }
+    ensureRequestState(req);
+    return this.dispatcher.handleMatchedRouteFast(
+      req,
+      res,
+      route,
+      params,
+      compiledState,
+    );
   }
 }

@@ -198,7 +198,7 @@ This is **optional** — you can also use `onMessage` + programmatic
 { "event": "message",  "room": "lobby", "from": "client-uuid", "data": { "text": "hello" } }
 { "event": "presence", "room": "lobby", "clients": [{ "id": "...", "state": {}, "joinedAt": 1716843600000 }] }
 { "event": "error",    "message": "Room limit exceeded", "code": "JOIN_FAILED" }
-{ "error": "Unauthorized", "code": "ROOM_JOIN_FORBIDDEN" }
+{ "event": "error",    "message": "Unauthorized", "code": "ROOM_JOIN_FORBIDDEN" }
 ```
 
 ## Backpressure

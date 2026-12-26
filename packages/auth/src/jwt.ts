@@ -18,10 +18,10 @@ import {
   createPrivateKey,
   createPublicKey,
   createSecretKey,
-  KeyObject,
   sign as cryptoSign,
-  timingSafeEqual,
   verify as cryptoVerify,
+  KeyObject,
+  timingSafeEqual,
 } from 'node:crypto';
 
 export type JwtAlgorithm =
@@ -103,10 +103,16 @@ function b64urlEncode(data: Buffer | string): string {
 }
 
 function b64urlDecode(segment: string, what: string): Buffer {
-  if (!B64URL.test(segment)) {
+  if (!B64URL.test(segment) || segment.length % 4 === 1) {
     throw new JwtError(`Invalid JWT: ${what} is not valid base64url`);
   }
-  return Buffer.from(segment, 'base64url');
+  const decoded = Buffer.from(segment, 'base64url');
+  // Reject non-canonical base64url encodings (non-zero trailing pad bits),
+  // eliminating Wycheproof signature/token malleability.
+  if (decoded.toString('base64url') !== segment) {
+    throw new JwtError(`Invalid JWT: ${what} is not canonical base64url`);
+  }
+  return decoded;
 }
 
 function decodeJson(segment: string, what: string): Record<string, unknown> {
@@ -378,6 +384,11 @@ export interface VerifyJwtOptions {
   currentDate?: Date;
 }
 
+const EC_SIGNATURE_BYTES: Record<string, number> = {
+  ES256: 64,
+  ES384: 96,
+};
+
 function verifySignature(
   alg: JwtAlgorithm,
   data: Buffer,
@@ -394,6 +405,10 @@ function verifySignature(
   }
   try {
     if (spec.family === 'ec') {
+      // RFC 7518 §3.4 mandates fixed-length IEEE P1363 (r||s); reject DER or truncated lengths.
+      if (signature.length !== EC_SIGNATURE_BYTES[alg]) {
+        return false;
+      }
       return cryptoVerify(
         spec.hash,
         data,
@@ -417,7 +432,10 @@ function validateClaims(payload: JwtClaims, options: VerifyJwtOptions): void {
   const tolerance = options.clockTolerance ?? 0;
 
   for (const claim of ['exp', 'nbf', 'iat'] as const) {
-    if (payload[claim] !== undefined && typeof payload[claim] !== 'number') {
+    if (
+      payload[claim] !== undefined &&
+      (typeof payload[claim] !== 'number' || !Number.isFinite(payload[claim]))
+    ) {
       throw new JwtError(`Invalid JWT: "${claim}" claim must be a number`);
     }
   }
@@ -522,6 +540,21 @@ export async function verifyJwt(
     throw new JwtError('Invalid JWT: expected three dot-separated segments');
   }
   const header = decodeJson(parts[0], 'header') as unknown as JwtHeader;
+
+  // RFC 7515 §4.1.11: reject any token declaring critical extensions we do not implement,
+  // and reject attacker-controlled remote/embedded key headers (`jku`, `x5u`, `jwk`, `x5c`).
+  if ('crit' in header) {
+    throw new JwtError(
+      'JWT rejected: unsupported critical header parameter "crit"',
+    );
+  }
+  for (const forbidden of ['jku', 'x5u', 'jwk', 'x5c'] as const) {
+    if (forbidden in header) {
+      throw new JwtError(
+        `JWT rejected: forbidden header parameter "${forbidden}" is not permitted`,
+      );
+    }
+  }
 
   if (typeof header.alg !== 'string' || NONE_ALG.test(header.alg)) {
     throw new JwtError('JWT rejected: unsigned ("none") tokens are forbidden');

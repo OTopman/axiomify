@@ -12,14 +12,160 @@ import {
   resolveClientIp,
   sanitizeRequestId,
   serializeCookie,
+  streamSseAsyncIterable,
   type SerializerInput,
+  type SseEvent,
+  type SseFrameMeta,
+  type SseStreamOptions,
 } from '@axiomify/core';
-import { randomUUID } from 'node:crypto';
-import { PassThrough, Readable, Transform } from 'node:stream';
 
 // Statuses that must not carry a response body per the Fetch spec — the
 // Response constructor throws if a non-null body is supplied for these.
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+function generateRequestId(): string {
+  const c = globalThis.crypto;
+  if (c && typeof c.randomUUID === 'function') {
+    return c.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (c && typeof c.getRandomValues === 'function') {
+    c.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex: string[] = [];
+  for (let i = 0; i < 16; i++) {
+    hex.push(bytes[i].toString(16).padStart(2, '0'));
+  }
+  return `${hex.slice(0, 4).join('')}-${hex.slice(4, 6).join('')}-${hex.slice(6, 8).join('')}-${hex.slice(8, 10).join('')}-${hex.slice(10, 16).join('')}`;
+}
+
+function concatUint8Arrays(
+  chunks: Uint8Array[],
+  totalLength: number,
+): Uint8Array {
+  if (chunks.length === 1) return chunks[0];
+  const out = new Uint8Array(totalLength);
+  let offset = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    out.set(chunks[i], offset);
+    offset += chunks[i].byteLength;
+  }
+  return out;
+}
+
+function toUint8Array(chunk: unknown): Uint8Array {
+  if (chunk instanceof Uint8Array) return chunk;
+  if (typeof chunk === 'string') return textEncoder.encode(chunk);
+  if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+  if (ArrayBuffer.isView(chunk)) {
+    return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  }
+  return textEncoder.encode(String(chunk));
+}
+
+function createBodyAsyncStream(rawBody: Uint8Array | null): unknown {
+  return {
+    async *[Symbol.asyncIterator](): AsyncIterableIterator<Uint8Array> {
+      if (rawBody && rawBody.byteLength > 0) {
+        yield rawBody;
+      }
+    },
+    destroy(): void {
+      /* no-op for buffered edge bodies */
+    },
+  };
+}
+
+function toWebReadableStream(
+  readable: unknown,
+  onClose: () => void,
+): ReadableStream<Uint8Array> {
+  // Already a Web ReadableStream
+  if (
+    readable &&
+    typeof (readable as ReadableStream<unknown>).getReader === 'function'
+  ) {
+    const source = readable as ReadableStream<unknown>;
+    let reader: ReadableStreamDefaultReader<unknown> | null = null;
+    return new ReadableStream<Uint8Array>({
+      start() {
+        reader = source.getReader();
+      },
+      async pull(controller) {
+        try {
+          const { done, value } = await reader!.read();
+          if (done) {
+            onClose();
+            controller.close();
+            return;
+          }
+          if (value !== undefined) {
+            controller.enqueue(toUint8Array(value));
+          }
+        } catch (err) {
+          onClose();
+          controller.error(err);
+        }
+      },
+      async cancel(reason) {
+        onClose();
+        await reader?.cancel(reason).catch(() => {});
+      },
+    });
+  }
+
+  // Node Readable or any AsyncIterable<Uint8Array | string>
+  const iterable = readable as AsyncIterable<unknown> & {
+    destroy?: () => void;
+  };
+  let iterator: AsyncIterator<unknown> | null = null;
+
+  return new ReadableStream<Uint8Array>({
+    start() {
+      if (iterable && typeof iterable[Symbol.asyncIterator] === 'function') {
+        iterator = iterable[Symbol.asyncIterator]();
+      }
+    },
+    async pull(controller) {
+      if (!iterator) {
+        onClose();
+        controller.close();
+        return;
+      }
+      try {
+        const { done, value } = await iterator.next();
+        if (done) {
+          onClose();
+          controller.close();
+          return;
+        }
+        if (value !== undefined) {
+          controller.enqueue(toUint8Array(value));
+        }
+      } catch (err) {
+        onClose();
+        controller.error(err);
+      }
+    },
+    async cancel() {
+      onClose();
+      if (typeof iterable?.destroy === 'function') {
+        iterable.destroy();
+      } else if (iterator && typeof iterator.return === 'function') {
+        await iterator.return().catch(() => {});
+      }
+    },
+  });
+}
 
 export interface ServerlessAdapterOptions {
   /**
@@ -70,11 +216,11 @@ export class ServerlessAdapter {
    */
   private async readBodyWithLimit(
     request: Request,
-  ): Promise<{ overLimit: boolean; buffer: Buffer | null }> {
+  ): Promise<{ overLimit: boolean; bytes: Uint8Array | null }> {
     const stream = request.body as ReadableStream<Uint8Array> | null;
     if (stream && typeof stream.getReader === 'function') {
       const reader = stream.getReader();
-      const chunks: Buffer[] = [];
+      const chunks: Uint8Array[] = [];
       let total = 0;
       try {
         for (;;) {
@@ -84,31 +230,31 @@ export class ServerlessAdapter {
           total += value.byteLength;
           if (total > this._maxBodySize) {
             await reader.cancel().catch(() => {});
-            return { overLimit: true, buffer: null };
+            return { overLimit: true, bytes: null };
           }
           chunks.push(
-            Buffer.from(value.buffer, value.byteOffset, value.byteLength),
+            new Uint8Array(value.buffer, value.byteOffset, value.byteLength),
           );
         }
       } catch {
         // Reading failed — treat as an empty body.
-        return { overLimit: false, buffer: null };
+        return { overLimit: false, bytes: null };
       }
       return {
         overLimit: false,
-        buffer: chunks.length ? Buffer.concat(chunks, total) : null,
+        bytes: chunks.length ? concatUint8Arrays(chunks, total) : null,
       };
     }
 
     // Fallback: no streamable body — buffer, then check.
     try {
-      const buf = Buffer.from(await request.arrayBuffer());
-      if (buf.length > this._maxBodySize) {
-        return { overLimit: true, buffer: null };
+      const buf = new Uint8Array(await request.arrayBuffer());
+      if (buf.byteLength > this._maxBodySize) {
+        return { overLimit: true, bytes: null };
       }
-      return { overLimit: false, buffer: buf };
+      return { overLimit: false, bytes: buf };
     } catch {
-      return { overLimit: false, buffer: null };
+      return { overLimit: false, bytes: null };
     }
   }
 
@@ -156,7 +302,7 @@ export class ServerlessAdapter {
 
     // Read body if method allows payload
     const hasBody = request.body && !['GET', 'HEAD'].includes(method);
-    let rawBody: Buffer | null = null;
+    let rawBody: Uint8Array | null = null;
     let body: unknown = null;
     if (hasBody) {
       // M5 (CWE-400): cap request body size to avoid unbounded buffering.
@@ -172,21 +318,21 @@ export class ServerlessAdapter {
       if (read.overLimit) {
         return new Response('Payload Too Large', { status: 413 });
       }
-      rawBody = read.buffer;
+      rawBody = read.bytes;
     }
 
-    if (rawBody && rawBody.length > 0) {
+    if (rawBody && rawBody.byteLength > 0) {
       const contentType = (
         (headers['content-type'] as string) || ''
       ).toLowerCase();
       if (contentType.includes('application/json')) {
         try {
-          body = JSON.parse(rawBody.toString('utf8'));
+          body = JSON.parse(textDecoder.decode(rawBody));
         } catch {
           body = undefined;
         }
       } else if (contentType.includes('application/x-www-form-urlencoded')) {
-        const params = new URLSearchParams(rawBody.toString('utf8'));
+        const params = new URLSearchParams(textDecoder.decode(rawBody));
         const parsed: Record<string, string | string[]> = Object.create(null);
         for (const [key, val] of params.entries()) {
           if (
@@ -248,7 +394,7 @@ export class ServerlessAdapter {
     let parsedRequestCookies: Record<string, string> | undefined;
 
     const req: AxiomifyRequest = {
-      id: sanitizeRequestId(headers['x-request-id'], () => randomUUID()),
+      id: sanitizeRequestId(headers['x-request-id'], generateRequestId),
       method,
       url,
       path,
@@ -259,7 +405,7 @@ export class ServerlessAdapter {
       params: Object.create(null),
       state: new RequestStateImpl(),
       raw: request,
-      stream: rawBody ? Readable.from(rawBody) : Readable.from([]),
+      stream: createBodyAsyncStream(rawBody) as AxiomifyRequest['stream'],
       signal: request.signal,
       get cookies() {
         const cookieHdr = headers['cookie'];
@@ -279,8 +425,9 @@ export class ServerlessAdapter {
       let responseBody: BodyInit | null = null;
       let headersSent = false;
       let isStreaming = false;
-      let sseStream: PassThrough | null = null;
-      let sseHeartbeat: NodeJS.Timeout | null = null;
+      let sseController: ReadableStreamDefaultController<Uint8Array> | null =
+        null;
+      let sseHeartbeat: ReturnType<typeof setInterval> | null = null;
       let sseAbortListener: (() => void) | null = null;
       let sseClosed = false;
 
@@ -290,6 +437,14 @@ export class ServerlessAdapter {
         if (sseHeartbeat) clearInterval(sseHeartbeat);
         if (sseAbortListener)
           request.signal.removeEventListener('abort', sseAbortListener);
+        if (sseController) {
+          try {
+            sseController.close();
+          } catch {
+            // Stream controller may already be closed/cancelled.
+          }
+          sseController = null;
+        }
         res.onStreamClose?.();
       };
 
@@ -385,7 +540,7 @@ export class ServerlessAdapter {
           }
           headersSent = true;
 
-          responseBody = payload;
+          responseBody = payload as BodyInit;
           if (contentType) {
             responseHeaders.set('content-type', contentType);
           }
@@ -415,7 +570,9 @@ export class ServerlessAdapter {
           }
 
           if (method === 'HEAD' || NULL_BODY_STATUSES.has(responseStatusCode)) {
-            readable.destroy();
+            if (typeof (readable as any)?.destroy === 'function') {
+              (readable as any).destroy();
+            }
             resolve(
               new Response(null, {
                 status: responseStatusCode,
@@ -437,26 +594,9 @@ export class ServerlessAdapter {
             }
           };
 
-          // Create a Transform stream to coerce any string chunks into Buffers
-          const binaryStream = new Transform({
-            transform(chunk, encoding, callback) {
-              if (typeof chunk === 'string') {
-                callback(null, Buffer.from(chunk, (encoding as any) || 'utf8'));
-              } else {
-                callback(null, chunk);
-              }
-            },
-          });
-
-          readable.on('close', triggerClose);
-          readable.on('end', triggerClose);
-          readable.on('error', triggerClose);
-
-          readable.pipe(binaryStream);
-
-          const webStream = Readable.toWeb(binaryStream);
+          const webStream = toWebReadableStream(readable, triggerClose);
           resolve(
-            new Response(webStream as any, {
+            new Response(webStream, {
               status: responseStatusCode,
               headers: responseHeaders,
             }),
@@ -483,17 +623,22 @@ export class ServerlessAdapter {
           if (!responseHeaders.has('connection'))
             responseHeaders.set('connection', 'keep-alive');
 
-          sseStream = new PassThrough();
-          sseStream.once('close', closeSse);
-          sseStream.once('end', closeSse);
-          sseStream.once('error', closeSse);
-          sseAbortListener = () => sseStream?.end();
+          const webSseStream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              sseController = controller;
+            },
+            cancel() {
+              closeSse();
+            },
+          });
+
+          sseAbortListener = () => closeSse();
           request.signal.addEventListener('abort', sseAbortListener, {
             once: true,
           });
 
           resolve(
-            new Response(Readable.toWeb(sseStream) as any, {
+            new Response(webSseStream, {
               status: responseStatusCode,
               headers: responseHeaders,
             }),
@@ -504,14 +649,18 @@ export class ServerlessAdapter {
               () => res.sseSend?.(null, 'ping'),
               sseHeartbeatMs,
             );
-            sseHeartbeat.unref?.();
+            (sseHeartbeat as { unref?: () => void }).unref?.();
           }
         },
-        sseSend(data, event) {
-          const frame = formatSseFrame(data, event);
+        sseSend(data, event, meta?: SseFrameMeta) {
+          const frame = formatSseFrame(data, event, meta);
           if (!headersSent) res.sseInit?.();
-          if (!sseStream || sseClosed) return;
-          sseStream.write(frame);
+          if (!sseController || sseClosed) return;
+          sseController.enqueue(textEncoder.encode(frame));
+        },
+        async sse(source: AsyncIterable<SseEvent>, options?: SseStreamOptions) {
+          await streamSseAsyncIterable(res, source, options, request.signal);
+          closeSse();
         },
         capabilities: { sse: true, streaming: true },
         get statusCode() {

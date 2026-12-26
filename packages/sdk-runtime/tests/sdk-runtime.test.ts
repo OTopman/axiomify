@@ -1,14 +1,14 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { BaseClient, SdkError } from '../src/index';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { OAuth2BearerProvider, StaticTokenProvider } from '../src/auth';
 import { LruTtlCache } from '../src/cache';
 import { CircuitBreaker, CircuitBreakerError } from '../src/circuit-breaker';
 import { EnvironmentSwitcher } from '../src/environment';
-import { Paginator } from '../src/pagination';
-import { OfflineQueue } from '../src/offline';
-import { StaticTokenProvider, OAuth2BearerProvider } from '../src/auth';
+import { BaseClient } from '../src/index';
 import { InterceptorManager } from '../src/interceptors';
-import { safeJsonStringify, isBinaryData } from '../src/serializer';
+import { OfflineQueue } from '../src/offline';
+import { Paginator } from '../src/pagination';
 import { withRetry } from '../src/retry';
+import { isBinaryData, safeJsonStringify } from '../src/serializer';
 import { SseClient } from '../src/sse';
 import { WebSocketClient } from '../src/websocket';
 
@@ -1389,6 +1389,262 @@ describe('@axiomify/sdk-runtime tests', () => {
       });
 
       expect(messages).toEqual([{ event: 'custom-evt', data: '{"ok":true}' }]);
+    });
+
+    it('supports per-request AbortSignal cancellation and halts retries immediately', async () => {
+      const controller = new AbortController();
+      let calls = 0;
+      const mockFetch = vi.fn().mockImplementation(async (_url, init) => {
+        calls++;
+        // Abort after the first retryable 503 so backoff/retry must stop immediately
+        controller.abort('cancelled-by-user');
+        expect(init?.signal).toBeDefined();
+        return {
+          ok: false,
+          status: 503,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ error: 'unavailable' }),
+        };
+      });
+
+      const client = new BaseClient({
+        baseUrl: 'https://api.example.com',
+        fetch: mockFetch,
+        timeoutMs: 5000,
+        retryConfig: { maxRetries: 3, baseDelayMs: 5000 },
+      });
+
+      await expect(
+        client.request({
+          path: '/items',
+          method: 'GET',
+          signal: controller.signal,
+        }),
+      ).rejects.toThrow();
+      expect(calls).toBe(1);
+
+      // Pre-aborted signal must not invoke fetch at all
+      const alreadyAborted = new AbortController();
+      alreadyAborted.abort(new Error('pre-aborted'));
+      const fetchNever = vi.fn();
+      const c2 = new BaseClient({
+        baseUrl: 'https://api.example.com',
+        fetch: fetchNever,
+      });
+      await expect(
+        c2.request({
+          path: '/items',
+          method: 'GET',
+          signal: alreadyAborted.signal,
+        }),
+      ).rejects.toThrow('pre-aborted');
+      expect(fetchNever).not.toHaveBeenCalled();
+    });
+
+    it('supports injectable fetch on OAuth2BearerProvider and SseClient', async () => {
+      const customOAuthFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ access_token: 'injected-token', expires_in: 120 }),
+      });
+      globalThis.fetch = vi
+        .fn()
+        .mockRejectedValue(new Error('global fetch should not be called'));
+
+      const oauth = new OAuth2BearerProvider(
+        'https://auth.example.com/token',
+        'cid',
+        'csecret',
+        'read',
+        { fetch: customOAuthFetch },
+      );
+      expect(await oauth.getToken()).toBe('Bearer injected-token');
+      expect(customOAuthFetch).toHaveBeenCalledTimes(1);
+
+      const customSseFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        body: {
+          getReader: () => {
+            let sent = false;
+            return {
+              read: async () => {
+                if (!sent) {
+                  sent = true;
+                  return {
+                    value: new TextEncoder().encode('data: hello-injected\n\n'),
+                    done: false,
+                  };
+                }
+                return { value: undefined, done: true };
+              },
+            };
+          },
+        },
+      });
+
+      const received: string[] = [];
+      let sse: SseClient;
+      await new Promise<void>((resolve) => {
+        sse = new SseClient('https://api.example.com/sse', {
+          fetch: customSseFetch,
+          onMessage: (_event, data) => {
+            received.push(data);
+            sse.disconnect();
+            resolve();
+          },
+        });
+        sse.connect();
+      });
+
+      expect(customSseFetch).toHaveBeenCalledTimes(1);
+      expect(received).toEqual(['hello-injected']);
+    });
+
+    it('covers Headers idempotency-key, abort during retry sleep, 204 responses, relative paths, and AbortSignal.any fallback', async () => {
+      // 1. withRetry with Headers instance idempotency-key & non-aborted signal during backoff
+      const okSignal = new AbortController().signal;
+      let retryCount = 0;
+      const headersRetry = await withRetry(
+        async () => {
+          retryCount++;
+          if (retryCount === 1) {
+            const e: any = new Error('transient');
+            e.status = 503;
+            throw e;
+          }
+          return 'recovered';
+        },
+        { maxRetries: 2, baseDelayMs: 5, maxDelayMs: 5 },
+        {
+          method: 'POST',
+          headers: new Headers({ 'Idempotency-Key': 'idem-hdr-1' }),
+          signal: okSignal,
+        },
+      );
+      expect(headersRetry).toBe('recovered');
+      expect(retryCount).toBe(2);
+
+      // 2. withRetry aborted mid-backoff (string reason + default reason)
+      const ac1 = new AbortController();
+      setTimeout(() => ac1.abort('stop-waiting'), 15);
+      await expect(
+        withRetry(
+          async () => {
+            const e: any = new Error('retry-me');
+            e.status = 503;
+            throw e;
+          },
+          { maxRetries: 2, baseDelayMs: 5000, maxDelayMs: 5000 },
+          { method: 'GET', signal: ac1.signal },
+        ),
+      ).rejects.toMatchObject({ name: 'AbortError', message: 'stop-waiting' });
+
+      const ac2 = new AbortController();
+      ac2.abort();
+      await expect(
+        withRetry(
+          async () => 'never',
+          { maxRetries: 1, baseDelayMs: 1 },
+          { method: 'GET', signal: ac2.signal },
+        ),
+      ).rejects.toThrow();
+
+      // 3. BaseClient 204 No Content, same-origin absolute URL, relative path, signal-only & AbortSignal.any fallback
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 204,
+        headers: new Headers(),
+      });
+      const client = new BaseClient({
+        baseUrl: 'https://api.example.com/v1',
+        fetch: mockFetch,
+      });
+
+      const res204 = await client.request({
+        path: 'relative-path',
+        method: 'DELETE',
+        signal: new AbortController().signal,
+      });
+      expect(res204).toBeNull();
+      expect(mockFetch.mock.calls[0][0]).toBe(
+        'https://api.example.com/v1/relative-path',
+      );
+
+      await client.request({
+        path: 'https://api.example.com/v1/same-origin',
+        method: 'GET',
+      });
+      expect(mockFetch.mock.calls[1][0]).toBe(
+        'https://api.example.com/v1/same-origin',
+      );
+
+      // Pre-aborted string reason in BaseClient
+      const strAbort = new AbortController();
+      strAbort.abort('client-str-abort');
+      await expect(
+        client.request({
+          path: '/aborted',
+          method: 'GET',
+          signal: strAbort.signal,
+        }),
+      ).rejects.toMatchObject({
+        name: 'AbortError',
+        message: 'client-str-abort',
+      });
+
+      // Fallback combined AbortController when AbortSignal.any is unavailable
+      const origAny = (AbortSignal as any).any;
+      Object.defineProperty(AbortSignal, 'any', {
+        value: undefined,
+        configurable: true,
+        writable: true,
+      });
+      try {
+        const callerAc = new AbortController();
+        const hangFetch = vi.fn().mockImplementation(async (_u, init) => {
+          return new Promise((_resolve, reject) => {
+            init.signal.addEventListener('abort', () =>
+              reject(new Error('combined-aborted')),
+            );
+          });
+        });
+        const timeoutClient = new BaseClient({
+          baseUrl: 'https://api.example.com',
+          timeoutMs: 15,
+          retryConfig: { maxRetries: 0 },
+          fetch: hangFetch,
+        });
+        await expect(
+          timeoutClient.request({
+            path: '/slow',
+            method: 'GET',
+            signal: callerAc.signal,
+          }),
+        ).rejects.toThrow('combined-aborted');
+
+        const callerAc2 = new AbortController();
+        setTimeout(() => callerAc2.abort('manual-abort'), 10);
+        const slowTimeoutClient = new BaseClient({
+          baseUrl: 'https://api.example.com',
+          timeoutMs: 5000,
+          retryConfig: { maxRetries: 0 },
+          fetch: hangFetch,
+        });
+        await expect(
+          slowTimeoutClient.request({
+            path: '/slow2',
+            method: 'GET',
+            signal: callerAc2.signal,
+          }),
+        ).rejects.toThrow('combined-aborted');
+      } finally {
+        Object.defineProperty(AbortSignal, 'any', {
+          value: origAny,
+          configurable: true,
+          writable: true,
+        });
+      }
     });
   });
 });

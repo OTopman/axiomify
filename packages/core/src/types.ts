@@ -1,10 +1,44 @@
 import { Readable } from 'stream';
 import { z, ZodTypeAny } from 'zod';
 
+export interface UploadStorageFileMeta {
+  fieldName: string;
+  originalName: string;
+  savedName: string;
+  mimeType: string;
+  maxSize: number;
+  autoSaveTo?: string;
+}
+
+export interface StoredFileRef {
+  path: string;
+  size: number;
+  buffer?: Buffer;
+  key?: string;
+  url?: string;
+  etag?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface UploadStorage {
+  put(
+    fileStream: Readable,
+    meta: UploadStorageFileMeta,
+  ): Promise<StoredFileRef>;
+  delete(ref: StoredFileRef): Promise<void>;
+}
+
 export interface FileConfig {
   maxSize: number;
   accept: string[];
-  autoSaveTo: string;
+  /**
+   * Destination directory for the default disk storage backend.
+   * Optional when a custom `storage` backend (e.g. `MemoryUploadStorage` or
+   * `StreamUploadStorage`) is supplied.
+   */
+  autoSaveTo?: string;
+  /** Pluggable upload storage backend (defaults to disk storage using `autoSaveTo`). */
+  storage?: UploadStorage;
   rename?: (originalName: string, mimetype: string) => string | Promise<string>;
   maxFiles?: number;
   preserveOriginalName?: boolean;
@@ -94,6 +128,25 @@ export interface AxiomifyRequest<
 export interface ResponseCapabilities {
   readonly sse: boolean;
   readonly streaming: boolean;
+  /** True when the adapter supports HTTP trailing headers via `setTrailer()`. */
+  readonly trailers?: boolean;
+}
+
+export interface SseFrameMeta {
+  /** Optional SSE `id:` field (must not contain CR/LF/NUL). */
+  id?: string;
+  /** Optional SSE `retry:` reconnection delay in milliseconds. */
+  retry?: number;
+}
+
+export interface SseEvent extends SseFrameMeta {
+  data: unknown;
+  event?: string;
+}
+
+export interface SseStreamOptions {
+  /** Optional periodic heartbeat interval in milliseconds. */
+  heartbeatMs?: number;
 }
 
 export interface AxiomifyResponse {
@@ -101,12 +154,26 @@ export interface AxiomifyResponse {
   header(key: string, value: string): this;
   getHeader(key: string): string | undefined;
   removeHeader(key: string): this;
+  /**
+   * Queue an HTTP trailing header (RFC 9110 §6.5).
+   * Supported on adapters reporting `capabilities.trailers === true`
+   * (e.g. `Http2Adapter` and `@axiomify/testing`).
+   */
+  setTrailer?(name: string, value: string): this;
   send<T>(data: T, message?: string): void;
   sendRaw(payload: any, contentType?: string): void;
   stream(readable: Readable, contentType?: string): void;
   readonly capabilities: ResponseCapabilities;
   sseInit?(sseHeartbeatMs?: number): void;
-  sseSend?(data: any, event?: string): void;
+  sseSend?(data: any, event?: string, meta?: SseFrameMeta): void;
+  /**
+   * Stream an async iterable of SSE events with automatic client-abort
+   * detection and iterator cleanup (`iterator.return?.()`).
+   */
+  sse?(
+    source: AsyncIterable<SseEvent>,
+    options?: SseStreamOptions,
+  ): Promise<void>;
   readonly statusCode: number;
   readonly raw: unknown;
   readonly headersSent: boolean;
@@ -139,7 +206,11 @@ export interface AxiomifyResponse {
 
 export interface SseCapableResponse extends AxiomifyResponse {
   sseInit(sseHeartbeatMs?: number): void;
-  sseSend(data: any, event?: string): void;
+  sseSend(data: any, event?: string, meta?: SseFrameMeta): void;
+  sse?(
+    source: AsyncIterable<SseEvent>,
+    options?: SseStreamOptions,
+  ): Promise<void>;
 }
 
 /**
@@ -375,6 +446,16 @@ export interface UploadedFile {
   path: string;
   size: number;
   mimetype: string;
+  /** Populated when using `MemoryUploadStorage`. */
+  buffer?: Buffer;
+  /** Populated when using object/stream storage backends (e.g. S3/R2/GCS). */
+  key?: string;
+  /** Optional public or signed URL returned by a custom storage backend. */
+  url?: string;
+  /** Optional entity tag returned by a custom storage backend. */
+  etag?: string;
+  /** Optional backend-specific metadata. */
+  metadata?: Record<string, unknown>;
 }
 
 export type RouteHandler<
@@ -550,6 +631,44 @@ export interface AppContext {
     scope<T>(moduleName: string, fn: () => T): T;
   };
 }
+
+export interface RegisterPluginOptions {
+  /** Optional path prefix prepended to all HTTP and WS routes registered inside this plugin. */
+  prefix?: string;
+  /**
+   * When `true` (default), DI registrations (`provide`) and hooks (`addHook`)
+   * remain isolated to this plugin and its nested children, never leaking upward
+   * to the parent or across sibling plugins.
+   * Set `encapsulate: false` to share services and hooks with the parent scope.
+   * @default true
+   */
+  encapsulate?: boolean;
+}
+
+export interface ScopedAxiomify {
+  route<S extends RouteSchema>(definition: RouteDefinition<S>): this;
+  ws<S extends RouteSchema, M = any>(definition: WsRouteDefinition<S, M>): this;
+  group(prefix: string, callback: (group: RouteGroup) => void): this;
+  group(
+    prefix: string,
+    options: RouteGroupOptions,
+    callback: (group: RouteGroup) => void,
+  ): this;
+  addHook<T extends HookType>(
+    type: T,
+    handler: import('./lifecycle').HookHandlerMap[T],
+  ): this;
+  register(plugin: EncapsulatedPlugin, options?: RegisterPluginOptions): this;
+  use(configurator: AppConfigurator | AppModule | AppModule[]): this;
+  resolve<K extends keyof AppServices>(token: K): AppServices[K];
+  resolve<T = unknown>(token: string | symbol): T;
+  readonly logger: import('./internal').AxiomifyLogger;
+}
+
+export type EncapsulatedPlugin = (
+  app: ScopedAxiomify,
+  context: AppContext,
+) => void;
 
 export type AppConfigurator = (
   app: import('./app').Axiomify,

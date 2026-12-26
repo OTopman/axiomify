@@ -11,6 +11,10 @@ import {
   formatSseFrame,
   isValidHeaderName,
   serializeCookie,
+  streamSseAsyncIterable,
+  type SseEvent,
+  type SseFrameMeta,
+  type SseStreamOptions,
 } from '@axiomify/core';
 import type { HttpResponse as UWSResponse } from 'uWebSockets.js';
 import { ErrorCache, statusLine } from './error-cache';
@@ -19,24 +23,56 @@ import type { NativeRequest } from './request';
 const NATIVE_CAPABILITIES: ResponseCapabilities = {
   sse: true,
   streaming: true,
+  trailers: false,
 };
 
 const BODYLESS_STATUS_CODES = new Set([204, 205, 304]);
 
+// Bounded cache of RFC 9110 validated header names -> lowercase form.
+// Eliminates repeated regex validation and `.toLowerCase()` string allocations
+// for the fixed set of standard response headers while capping size against
+// attacker-controlled dynamic header names.
+const VALIDATED_HEADER_NAME_CACHE = new Map<string, string>();
+const HEADER_NAME_CACHE_LIMIT = 512;
+
+function validateAndNormalizeHeaderName(key: string): string | null {
+  const cached = VALIDATED_HEADER_NAME_CACHE.get(key);
+  if (cached !== undefined) return cached;
+  if (!isValidHeaderName(key)) return null;
+  const lower = key.toLowerCase();
+  if (VALIDATED_HEADER_NAME_CACHE.size < HEADER_NAME_CACHE_LIMIT) {
+    VALIDATED_HEADER_NAME_CACHE.set(key, lower);
+  }
+  return lower;
+}
+
+/** SIMD-backed CR/LF/NUL injection check — equivalent to /[\r\n\0]/. */
+function hasHeaderInjection(value: string): boolean {
+  return (
+    value.indexOf('\r') !== -1 ||
+    value.indexOf('\n') !== -1 ||
+    value.indexOf('\0') !== -1
+  );
+}
+
+/** Pre-validated static header tuple: `[lowercaseName, originalName, value]`. */
+export type PrevalidatedHeaderTuple = readonly [string, string, string];
+
 /**
  * `AxiomifyResponse` implementation backed by uWebSockets.js.
  *
- * Hot-path notes:
- *   - `cork()` batches all writes to a single TCP segment. Every `send`,
- *     `sendRaw`, `stream`, and `sseInit` corks before writing.
- *   - The serializer input object is pre-allocated per response and mutated
- *     in place — no allocation per send call. The contract assumes the
- *     serializer is synchronous (enforced by `makeSerialize`'s probe).
- *   - `headers` is a plain object, not a Map. Responses with ≤10 headers
- *     are faster with object lookups in V8; the upper bound from real apps
- *     is much smaller than the cutoff where Map wins.
- *   - Both streaming paths (HTTP chunked + SSE) bound their pending-bytes
- *     buffer so a slow client can't OOM the process.
+ * Hot-path architecture:
+ *   - `_headers` is lazily allocated (`null` until a header is set) and keyed
+ *     by lowercase header name (`Record<string, [string, string]>`), giving
+ *     O(1) case-insensitive set/get/delete with zero `Object.keys()` scans.
+ *   - `_helmetHeaders` + `_blockedHeaders` allow `@axiomify/helmet` to apply
+ *     startup-validated static headers and enforce late header stripping via
+ *     two pointer assignments (zero `Object.defineProperty`, zero per-request
+ *     closures, zero V8 hidden-class deopt).
+ *   - When `_inSyncCallback` is true (inside uWS's already-corked synchronous
+ *     `onHttp` callback), `send()` writes directly without a redundant
+ *     JS→C++ `cork()` closure bounce and skips `writeStatus('200 OK')` (uWS
+ *     defaults to `200 OK`). Async sends always `cork()`.
  */
 export class NativeResponse implements AxiomifyResponse {
   public statusCode = 200;
@@ -49,28 +85,34 @@ export class NativeResponse implements AxiomifyResponse {
   public payload?: unknown;
   public responseMessage?: string;
 
+  /**
+   * True ONLY while executing synchronously inside uWS's auto-corked `onHttp`
+   * callback. Cleared to `false` by `NativeAdapter` before returning from the
+   * callback so every async write properly enters `raw.cork(...)`.
+   * @internal
+   */
+  public _inSyncCallback = false;
+
   private readonly _app: Axiomify;
   private readonly _req: NativeRequest;
   private readonly _method: HttpMethod;
   private readonly _serialize: (input: SerializerInput) => unknown;
   private readonly _errorCache: ErrorCache;
-  // Null-prototype plain object beats Map for small-header lookups and prevents prototype key collisions.
-  private _headers: Record<string, string> = Object.create(null);
-  // Set-Cookie lines are kept out of _headers: RFC 6265 forbids folding
-  // multiple cookies into one header, so they need their own list. Lazily
-  // allocated — most responses set no cookies.
-  private _cookies: string[] | null = null;
-  // Pre-allocated serializer input bag — mutated in place on every send()
-  // instead of allocating a new object per response. Safe because _serialize
-  // is always called synchronously within send(), with no re-entrancy risk
-  // (makeSerialize() probes for async returns and throws at construction).
-  private readonly _serializeInput: SerializerInput;
 
-  // SSE backpressure state. SSE_PENDING_BYTE_CAP is smaller than the stream
-  // cap because SSE events are typically tiny — 1 MiB of buffered events
-  // represents thousands of dropped seconds for a busy stream.
+  // Lazy O(1) case-insensitive header store: lowerKey -> value (no tuple allocs)
+  private _headers: Record<string, string> | null = null;
+
+  // Pre-validated startup-constant headers & blocked header names from Helmet.
+  private _helmetHeaders: readonly PrevalidatedHeaderTuple[] | null = null;
+  private _helmetHeaderMap: Record<string, string> | null = null;
+  private _removedHelmetHeaders: Set<string> | null = null;
+  private _blockedHeaders: ReadonlySet<string> | null = null;
+
+  // Set-Cookie lines are kept out of _headers: RFC 6265 forbids folding.
+  private _cookies: string[] | null = null;
+
   private static readonly SSE_PENDING_BYTE_CAP = 1 * 1024 * 1024;
-  private _pendingSse: string[] = [];
+  private _pendingSse: string[] | null = null;
   private _pendingSseBytes = 0;
   private _flushingSse = false;
 
@@ -92,13 +134,44 @@ export class NativeResponse implements AxiomifyResponse {
     this._serialize = serialize;
     this._errorCache = errorCache;
     this._onHeadersSent = onHeadersSent;
-    this._serializeInput = {
-      data: undefined,
-      message: undefined,
-      statusCode: 200,
-      isError: false,
-      req,
-    };
+  }
+
+  /**
+   * Zero-allocation fast-path for `@axiomify/helmet`.
+   * All tuples in `staticHeaders` MUST already have been validated at startup
+   * with `isValidHeaderName()` and `HEADER_INJECTION_PATTERN`.
+   * @internal
+   */
+  public _applyHelmetFast(
+    staticHeaders: readonly PrevalidatedHeaderTuple[],
+    staticHeaderMap: Record<string, string>,
+    blockedHeaders: ReadonlySet<string> | null,
+  ): void {
+    this._helmetHeaders = staticHeaders;
+    this._helmetHeaderMap = staticHeaderMap;
+    this._blockedHeaders = blockedHeaders;
+    if (blockedHeaders !== null && this._headers !== null) {
+      for (const lower of blockedHeaders) {
+        delete this._headers[lower];
+      }
+    }
+  }
+
+  /**
+   * Fast-path for trusted internal core headers (e.g. `X-Request-Id` already
+   * validated by `sanitizeRequestId()` against RFC 9110 token characters).
+   * @internal
+   */
+  public _setTrustedHeader(
+    lowerKey: string,
+    _key: string,
+    value: string,
+  ): void {
+    const headers = this._headers ?? (this._headers = Object.create(null));
+    headers[lowerKey] = value;
+    if (this._removedHelmetHeaders !== null) {
+      this._removedHelmetHeaders.delete(lowerKey);
+    }
   }
 
   status(code: number): this {
@@ -107,45 +180,59 @@ export class NativeResponse implements AxiomifyResponse {
   }
 
   header(key: string, value: string): this {
-    // Reject invalid header field names (RFC 9110 §5.6.2 token) and CR/LF/NUL
-    // in values. uWS's writeHeader does not validate this and would pass `\r\n`
-    // straight through, producing a response-splitting / header-injection foothold:
-    //
-    //   res.header('X-Foo', 'bar\r\nSet-Cookie: pwned=1')
-    //
-    // would split the response and inject an attacker-controlled cookie.
-    // Throwing here is correct per RFC 9110 §5.5 — invalid characters MUST
-    // NOT appear in field names or values.
-    if (!isValidHeaderName(key) || HEADER_INJECTION_PATTERN.test(value)) {
+    const lower = validateAndNormalizeHeaderName(key);
+    if (lower === null || hasHeaderInjection(value)) {
       throw new Error(
         `[Axiomify/native] header() rejected invalid name or CR/LF/NUL value ` +
           `(response splitting prevention). Use RFC 9110 header tokens and strip control characters before ` +
           `passing user-controlled data to res.header().`,
       );
     }
-    this._removeHeaderCaseInsensitive(key);
-    this._headers[key] = value;
+    const headers = this._headers ?? (this._headers = Object.create(null));
+    headers[lower] = value;
+    if (this._removedHelmetHeaders !== null) {
+      this._removedHelmetHeaders.delete(lower);
+    }
     return this;
   }
 
   getHeader(key: string): string | undefined {
-    const direct = this._headers[key];
-    if (direct !== undefined) return direct;
-    const lower = key.toLowerCase();
-    for (const k of Object.keys(this._headers)) {
-      if (k.toLowerCase() === lower) return this._headers[k];
+    const lower = VALIDATED_HEADER_NAME_CACHE.get(key) ?? key.toLowerCase();
+    if (this._headers !== null) {
+      const val = this._headers[lower];
+      if (val !== undefined) return val;
+    }
+    if (
+      this._helmetHeaderMap !== null &&
+      (this._removedHelmetHeaders === null ||
+        !this._removedHelmetHeaders.has(lower))
+    ) {
+      return this._helmetHeaderMap[lower];
     }
     return undefined;
   }
 
   removeHeader(key: string): this {
-    this._removeHeaderCaseInsensitive(key);
+    const lower = VALIDATED_HEADER_NAME_CACHE.get(key) ?? key.toLowerCase();
+    if (this._headers !== null) {
+      delete this._headers[lower];
+    }
+    if (
+      this._helmetHeaderMap !== null &&
+      this._helmetHeaderMap[lower] !== undefined
+    ) {
+      (this._removedHelmetHeaders ??= new Set()).add(lower);
+    }
     return this;
   }
 
+  setTrailer(_name: string, _value: string): this {
+    throw new Error(
+      '[Axiomify/native] NativeResponse (uWebSockets.js) does not support HTTP trailers. Use Http2Adapter when HTTP trailers are required.',
+    );
+  }
+
   cookie(name: string, value: string, options?: CookieOptions): this {
-    // serializeCookie validates name/value/attributes (including the CR/LF
-    // injection class header() guards against) and throws on bad input.
     (this._cookies ??= []).push(serializeCookie(name, value, options));
     return this;
   }
@@ -174,19 +261,82 @@ export class NativeResponse implements AxiomifyResponse {
     );
   }
 
-  private _hasHeaderCaseInsensitive(name: string): boolean {
-    const lower = name.toLowerCase();
-    for (const key of Object.keys(this._headers)) {
-      if (key.toLowerCase() === lower) return true;
+  private _hasContentType(): boolean {
+    if (this._headers !== null && this._headers['content-type'] !== undefined) {
+      return true;
+    }
+    if (
+      this._helmetHeaderMap !== null &&
+      this._helmetHeaderMap['content-type'] !== undefined &&
+      (this._removedHelmetHeaders === null ||
+        !this._removedHelmetHeaders.has('content-type'))
+    ) {
+      return true;
     }
     return false;
   }
 
-  private _removeHeaderCaseInsensitive(name: string): void {
-    const lower = name.toLowerCase();
-    for (const key of Object.keys(this._headers)) {
-      if (key.toLowerCase() === lower) delete this._headers[key];
+  private _writeAllHeaders(): void {
+    const raw = this.raw;
+    const headers = this._headers;
+    const helmet = this._helmetHeaders;
+    const blocked = this._blockedHeaders;
+
+    if (helmet !== null) {
+      const removed = this._removedHelmetHeaders;
+      if (headers === null && removed === null && blocked === null) {
+        for (let i = 0; i < helmet.length; i++) {
+          const entry = helmet[i];
+          raw.writeHeader(entry[1], entry[2]);
+        }
+      } else {
+        for (let i = 0; i < helmet.length; i++) {
+          const entry = helmet[i];
+          const lower = entry[0];
+          if (
+            (headers !== null && headers[lower] !== undefined) ||
+            (removed !== null && removed.has(lower)) ||
+            (blocked !== null && blocked.has(lower))
+          ) {
+            continue;
+          }
+          raw.writeHeader(entry[1], entry[2]);
+        }
+      }
     }
+
+    if (headers !== null) {
+      if (blocked === null) {
+        for (const lower in headers) {
+          raw.writeHeader(lower, headers[lower]);
+        }
+      } else {
+        for (const lower in headers) {
+          if (blocked.has(lower)) {
+            delete headers[lower];
+            continue;
+          }
+          raw.writeHeader(lower, headers[lower]);
+        }
+      }
+    }
+  }
+
+  private _commitJsonSend(body: string): void {
+    const raw = this.raw;
+    if (this.statusCode !== 200) {
+      raw.writeStatus(statusLine(this.statusCode));
+    }
+    if (!this._hasContentType()) {
+      raw.writeHeader('Content-Type', 'application/json');
+    }
+    if (this._helmetHeaders !== null || this._headers !== null) {
+      this._writeAllHeaders();
+    }
+    if (this._cookies !== null) {
+      this._writeCookies();
+    }
+    raw.end(this._mustSuppressBody() ? '' : body);
   }
 
   send<T>(data: T, message?: string): void {
@@ -194,34 +344,26 @@ export class NativeResponse implements AxiomifyResponse {
     this.headersSent = true;
     this._onHeadersSent?.();
 
-    // Mutate the pre-allocated input bag rather than allocating a new
-    // object. _serialize is synchronous-by-contract.
-    const inp = this._serializeInput;
-    inp.data = data;
-    inp.message = message;
-    inp.statusCode = this.statusCode;
-    inp.isError = this.statusCode >= 400;
-    const payload = this._serialize(inp);
+    const payload = this._serialize({
+      data,
+      message,
+      statusCode: this.statusCode,
+      isError: this.statusCode >= 400,
+      req: this._req,
+    });
 
-    // Store payload for ValidatingResponse introspection.
     this.payload = payload;
     this.responseMessage = message;
 
     const body = JSON.stringify(payload);
-    const sl = statusLine(this.statusCode);
-    const headers = this._headers;
 
-    this.raw.cork(() => {
-      this.raw.writeStatus(sl);
-      if (!this._hasHeaderCaseInsensitive('content-type')) {
-        this.raw.writeHeader('Content-Type', 'application/json');
-      }
-      for (const k in headers) {
-        this.raw.writeHeader(k, headers[k]);
-      }
-      this._writeCookies();
-      this.raw.end(this._mustSuppressBody() ? '' : body);
-    });
+    if (this._inSyncCallback) {
+      this._commitJsonSend(body);
+    } else {
+      this.raw.cork(() => {
+        this._commitJsonSend(body);
+      });
+    }
   }
 
   sendRaw(payload: unknown, contentType = 'text/plain'): void {
@@ -240,20 +382,28 @@ export class NativeResponse implements AxiomifyResponse {
         : Buffer.isBuffer(payload)
           ? payload
           : String(payload);
-    const sl = statusLine(this.statusCode);
-    const headers = this._headers;
 
-    this.raw.cork(() => {
-      this.raw.writeStatus(sl);
-      if (!this._hasHeaderCaseInsensitive('content-type')) {
+    const commit = () => {
+      if (this.statusCode !== 200) {
+        this.raw.writeStatus(statusLine(this.statusCode));
+      }
+      if (!this._hasContentType()) {
         this.raw.writeHeader('Content-Type', contentType);
       }
-      for (const k in headers) {
-        this.raw.writeHeader(k, headers[k]);
+      if (this._helmetHeaders !== null || this._headers !== null) {
+        this._writeAllHeaders();
       }
-      this._writeCookies();
+      if (this._cookies !== null) {
+        this._writeCookies();
+      }
       this.raw.end(this._mustSuppressBody() ? '' : (body as string));
-    });
+    };
+
+    if (this._inSyncCallback) {
+      commit();
+    } else {
+      this.raw.cork(commit);
+    }
   }
 
   stream(
@@ -270,14 +420,13 @@ export class NativeResponse implements AxiomifyResponse {
     this._onHeadersSent?.();
 
     if (this._mustSuppressBody()) {
-      this._removeHeaderCaseInsensitive('content-length');
+      this.removeHeader('content-length');
       this.raw.cork(() => {
         this.raw.writeStatus(statusLine(this.statusCode));
-        if (!this._hasHeaderCaseInsensitive('content-type')) {
+        if (!this._hasContentType()) {
           this.raw.writeHeader('Content-Type', contentType);
         }
-        for (const key in this._headers)
-          this.raw.writeHeader(key, this._headers[key]);
+        this._writeAllHeaders();
         this._writeCookies();
         this.raw.end('');
       });
@@ -287,32 +436,18 @@ export class NativeResponse implements AxiomifyResponse {
 
     this.isStreaming = true;
 
-    const sl = statusLine(this.statusCode);
-    const headers = this._headers;
-
     this.raw.cork(() => {
-      this.raw.writeStatus(sl);
-      if (!this._hasHeaderCaseInsensitive('content-type')) {
+      this.raw.writeStatus(statusLine(this.statusCode));
+      if (!this._hasContentType()) {
         this.raw.writeHeader('Content-Type', contentType);
       }
-      // A response cannot have both Content-Length and Transfer-Encoding.
-      // Streaming uses chunked framing, so discard a user/plugin-supplied
-      // length before serialising headers.
-      this._removeHeaderCaseInsensitive('content-length');
+      this.removeHeader('content-length');
       this.raw.writeHeader('Transfer-Encoding', 'chunked');
-      for (const k in headers) {
-        this.raw.writeHeader(k, headers[k]);
-      }
+      this._writeAllHeaders();
       this._writeCookies();
     });
 
-    // Cap pending bytes under backpressure. A slow client with TCP window=0
-    // would otherwise let the application's source readable accumulate in
-    // `pending` without bound — OOM in minutes for any video/log stream.
-    // The pause/resume mechanism mitigates throughput but cannot defend
-    // against a misbehaving source that ignores pause(); the hard cap below
-    // protects memory regardless.
-    const PENDING_BYTE_CAP = 8 * 1024 * 1024; // 8 MiB per response
+    const PENDING_BYTE_CAP = 8 * 1024 * 1024;
     const pending: Uint8Array[] = [];
     let pendingBytes = 0;
     let flushing = false;
@@ -354,8 +489,6 @@ export class NativeResponse implements AxiomifyResponse {
     readable.on('data', (chunk: Buffer | string) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       if (pendingBytes + buf.byteLength > PENDING_BYTE_CAP) {
-        // Source is producing faster than the client can drain. Better to
-        // kill one slow connection than to OOM the process.
         readable.destroy(
           new Error(
             `[Axiomify/native] response stream exceeded pending-bytes cap ` +
@@ -406,21 +539,16 @@ export class NativeResponse implements AxiomifyResponse {
     this.headersSent = true;
     this._onHeadersSent?.();
 
-    const sl = statusLine(this.statusCode);
-    const headers = this._headers;
-
-    this._removeHeaderCaseInsensitive('content-type');
-    this._removeHeaderCaseInsensitive('cache-control');
-    this._removeHeaderCaseInsensitive('connection');
+    this.removeHeader('content-type');
+    this.removeHeader('cache-control');
+    this.removeHeader('connection');
 
     this.raw.cork(() => {
-      this.raw.writeStatus(sl);
+      this.raw.writeStatus(statusLine(this.statusCode));
       this.raw.writeHeader('Content-Type', 'text/event-stream');
       this.raw.writeHeader('Cache-Control', 'no-cache');
       this.raw.writeHeader('Connection', 'keep-alive');
-      for (const k in headers) {
-        this.raw.writeHeader(k, headers[k]);
-      }
+      this._writeAllHeaders();
       this._writeCookies();
     });
 
@@ -431,7 +559,6 @@ export class NativeResponse implements AxiomifyResponse {
       this._req.signal.addEventListener('abort', () => clearInterval(interval));
     }
 
-    // Support onClose hooks similar to streams
     this.isStreaming = true;
     const abortListener = () => {
       this.onStreamClose?.();
@@ -441,9 +568,11 @@ export class NativeResponse implements AxiomifyResponse {
 
   private _flushSse(): boolean {
     if (this.aborted) return true;
+    const queue = this._pendingSse;
+    if (!queue) return true;
     const res = this.raw;
-    while (this._pendingSse.length > 0) {
-      const chunk = this._pendingSse[0];
+    while (queue.length > 0) {
+      const chunk = queue[0];
       const ok = res.write(chunk);
       if (!ok) {
         if (!this._flushingSse) {
@@ -455,15 +584,15 @@ export class NativeResponse implements AxiomifyResponse {
         }
         return false;
       }
-      this._pendingSse.shift();
+      queue.shift();
       this._pendingSseBytes -= chunk.length;
     }
     return true;
   }
 
-  sseSend(data: any, event?: string): void {
+  sseSend(data: any, event?: string, meta?: SseFrameMeta): void {
     if (this.aborted) return;
-    const payload = formatSseFrame(data, event);
+    const payload = formatSseFrame(data, event, meta);
     if (!this.headersSent) {
       this.sseInit();
     }
@@ -472,9 +601,6 @@ export class NativeResponse implements AxiomifyResponse {
       this._pendingSseBytes + payload.length >
       NativeResponse.SSE_PENDING_BYTE_CAP
     ) {
-      // Slow consumer: a client that doesn't drain its TCP buffer would let
-      // _pendingSse grow without bound. EventSource spec mandates client
-      // auto-reconnect with Last-Event-ID, so closing here is recoverable.
       this.aborted = true;
       try {
         this.raw.cork(() => this.raw.end());
@@ -484,8 +610,23 @@ export class NativeResponse implements AxiomifyResponse {
       return;
     }
 
-    this._pendingSse.push(payload);
+    (this._pendingSse ??= []).push(payload);
     this._pendingSseBytes += payload.length;
     this._flushSse();
+  }
+
+  async sse(
+    source: AsyncIterable<SseEvent>,
+    options?: SseStreamOptions,
+  ): Promise<void> {
+    await streamSseAsyncIterable(this, source, options, this._req.signal);
+    if (!this.aborted) {
+      try {
+        this.raw.cork(() => this.raw.end());
+      } catch {
+        /* already ended */
+      }
+      this.onStreamClose?.();
+    }
   }
 }

@@ -13,3 +13,5 @@ export { TestResponse } from './response';
 export type { CapturedSseEvent } from './response';
 export { parseSetCookie } from './set-cookie';
 export type { ParsedSetCookie } from './set-cookie';
+export { TestWsConnection } from './ws';
+export type { PublishedWsMessage, WsConnectOptions } from './ws';

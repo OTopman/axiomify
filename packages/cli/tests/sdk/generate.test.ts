@@ -1,11 +1,11 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { Axiomify } from '@axiomify/core';
+import { BaseClient } from '@axiomify/sdk-runtime';
+import { createTestClient } from '@axiomify/testing';
+import ts from 'typescript';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { generateSdk } from '../../src/commands/sdk/generate';
 import { TypeScriptGenerator } from '../../src/sdk/generator/targets/typescript';
 import type { IRSchema } from '../../src/sdk/ir/types';
-import { Axiomify } from '@axiomify/core';
-import { createTestClient } from '@axiomify/testing';
-import { BaseClient } from '@axiomify/sdk-runtime';
-import ts from 'typescript';
 
 describe('SDK Generation CLI Command', () => {
   let consoleErrorSpy: any;
@@ -122,6 +122,18 @@ describe('generated TypeScript SDK contract', () => {
       outputDir: '/tmp/tasks-sdk',
     }).generate();
     const generatedClient = files.find((file) => file.path === 'client.ts');
+    const generatedPkg = files.find((file) => file.path === 'package.json');
+    expect(generatedPkg).toBeDefined();
+    expect(JSON.parse(generatedPkg!.content).dependencies.zod).toBe('^4.0.0');
+
+    const v3Files = await new TypeScriptGenerator(schema, {
+      packageName: 'tasks-sdk-v3',
+      outputDir: '/tmp/tasks-sdk-v3',
+      zodVersion: '^3.22.0',
+    }).generate();
+    const v3Pkg = v3Files.find((file) => file.path === 'package.json');
+    expect(JSON.parse(v3Pkg!.content).dependencies.zod).toBe('^3.22.0');
+
     expect(generatedClient?.content).toContain('async createTask(');
     expect(generatedClient?.content).toContain("method: 'POST'");
     expect(generatedClient?.content).toContain('path: `/api/v1/tasks`');

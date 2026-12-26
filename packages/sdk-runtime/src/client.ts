@@ -104,21 +104,56 @@ export class BaseClient {
       const fetchImpl = this.config.fetch || globalThis.fetch;
 
       const execRequest = async () => {
+        if (req.signal?.aborted) {
+          const reason = req.signal.reason;
+          if (reason instanceof Error) throw reason;
+          const abortErr = new Error(
+            typeof reason === 'string' ? reason : 'The operation was aborted',
+          );
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
+
         const attemptHeaders = new Headers(headers);
         const attemptOpts: RequestInit = {
           ...fetchOpts,
           headers: attemptHeaders,
         };
-        let abortController: AbortController | undefined;
-        let timeoutId: any;
+        let timeoutController: AbortController | undefined;
+        let combinedController: AbortController | undefined;
+        let onCallerAbort: (() => void) | undefined;
+        let onTimeoutAbort: (() => void) | undefined;
+        let timeoutId: ReturnType<typeof setTimeout> | undefined;
 
         if (this.config.timeoutMs) {
-          abortController = new AbortController();
-          attemptOpts.signal = abortController.signal;
+          timeoutController = new AbortController();
           timeoutId = setTimeout(
-            () => abortController?.abort(),
+            () => timeoutController?.abort(),
             this.config.timeoutMs,
           );
+        }
+
+        if (req.signal && timeoutController) {
+          if (typeof AbortSignal.any === 'function') {
+            attemptOpts.signal = AbortSignal.any([
+              req.signal,
+              timeoutController.signal,
+            ]);
+          } else {
+            combinedController = new AbortController();
+            onCallerAbort = () => combinedController?.abort(req.signal?.reason);
+            onTimeoutAbort = () =>
+              combinedController?.abort(timeoutController?.signal.reason);
+            req.signal.addEventListener('abort', onCallerAbort, { once: true });
+            timeoutController.signal.addEventListener('abort', onTimeoutAbort, {
+              once: true,
+            });
+            attemptOpts.signal = combinedController.signal;
+          }
+        } else if (req.signal) {
+          attemptOpts.signal = req.signal;
+        } else if (timeoutController) {
+          attemptOpts.signal = timeoutController.signal;
         }
 
         try {
@@ -172,12 +207,22 @@ export class BaseClient {
           return await this.interceptors.runErrorInterceptors(err);
         } finally {
           if (timeoutId) clearTimeout(timeoutId);
+          if (onCallerAbort && req.signal) {
+            req.signal.removeEventListener('abort', onCallerAbort);
+          }
+          if (onTimeoutAbort && timeoutController) {
+            timeoutController.signal.removeEventListener(
+              'abort',
+              onTimeoutAbort,
+            );
+          }
         }
       };
 
       return withRetry(execRequest, this.config.retryConfig, {
         method: req.method,
         headers,
+        signal: req.signal,
       });
     });
   }
