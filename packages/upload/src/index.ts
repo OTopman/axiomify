@@ -171,12 +171,67 @@ function detectMime(buffer: Buffer): string | undefined {
     return 'video/mp4';
   }
 
-  const asText = buffer.toString('utf8').trimStart();
-  if (/^(?:<\?xml[\s\S]*?)?(?:<!--[\s\S]*?-->\s*)*<svg[\s>]/i.test(asText)) {
+  const asText = buffer.toString('utf8');
+  if (isSvgMarkup(asText)) {
     return 'image/svg+xml';
   }
 
   return undefined;
+}
+
+/**
+ * Guaranteed O(n) linear SVG prolog/root detector (avoids regex backtracking
+ * on repeated XML comments or processing instructions).
+ */
+function isSvgMarkup(text: string): boolean {
+  let i = 0;
+  const len = text.length;
+
+  const skipWs = () => {
+    while (i < len) {
+      const ch = text.charCodeAt(i);
+      if (ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 0xfeff) {
+        i++;
+      } else {
+        break;
+      }
+    }
+  };
+
+  while (i < len) {
+    skipWs();
+    if (text.startsWith('<?', i)) {
+      const end = text.indexOf('?>', i + 2);
+      if (end === -1) return false;
+      i = end + 2;
+      continue;
+    }
+    if (text.startsWith('<!--', i)) {
+      const end = text.indexOf('-->', i + 4);
+      if (end === -1) return false;
+      i = end + 3;
+      continue;
+    }
+    if (text.slice(i, i + 9).toUpperCase() === '<!DOCTYPE') {
+      const end = text.indexOf('>', i + 9);
+      if (end === -1) return false;
+      i = end + 1;
+      continue;
+    }
+    break;
+  }
+
+  if (text.slice(i, i + 4).toLowerCase() !== '<svg') return false;
+  if (i + 4 >= len) return false;
+  const next = text.charCodeAt(i + 4);
+  return (
+    next === 62 || // >
+    next === 47 || // /
+    next === 32 || // space
+    next === 9 || // \t
+    next === 10 || // \n
+    next === 13 // \r
+  );
 }
 
 const SNIFFABLE_MIME_TYPES = new Set([

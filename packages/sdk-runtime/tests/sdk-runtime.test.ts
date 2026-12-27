@@ -1391,6 +1391,44 @@ describe('@axiomify/sdk-runtime tests', () => {
       expect(messages).toEqual([{ event: 'custom-evt', data: '{"ok":true}' }]);
     });
 
+    it('flushes buffered SSE line and pending event data when stream closes without trailing blank line', async () => {
+      const chunks = [
+        new TextEncoder().encode('event: final-evt\ndata: trailing-payload'),
+      ];
+      let idx = 0;
+      globalThis.fetch = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        body: {
+          getReader: () => ({
+            read: async () => {
+              if (idx < chunks.length) {
+                return { value: chunks[idx++], done: false };
+              }
+              return { value: undefined, done: true };
+            },
+          }),
+        },
+      });
+
+      const messages: Array<{ event: string; data: string }> = [];
+      await new Promise<void>((resolve) => {
+        const sse = new SseClient('https://api.example.com/events', {
+          maxRetries: 0,
+          onMessage: (event, data) => {
+            messages.push({ event, data });
+            sse.disconnect();
+            resolve();
+          },
+        });
+        sse.connect();
+      });
+
+      expect(messages).toEqual([
+        { event: 'final-evt', data: 'trailing-payload' },
+      ]);
+    });
+
     it('supports per-request AbortSignal cancellation and halts retries immediately', async () => {
       const controller = new AbortController();
       let calls = 0;

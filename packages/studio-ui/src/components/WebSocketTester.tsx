@@ -43,6 +43,18 @@ import {
 } from '../utils/request-collections';
 import { VariableInput } from './VariableInput';
 
+const SOCKET_IO_PATH_SEGMENT = 'socket.io';
+
+function isSocketIoRoutePath(routePath: string): boolean {
+  const pathname = routePath.split('?')[0].replace(/\/+$/, '');
+  if (!pathname.startsWith('/')) return pathname === SOCKET_IO_PATH_SEGMENT;
+  const segments = pathname.split('/');
+  for (let i = 1; i < segments.length; i++) {
+    if (segments[i] === SOCKET_IO_PATH_SEGMENT) return true;
+  }
+  return false;
+}
+
 export type WsPayloadType =
   'json' | 'text' | 'xml' | 'yaml' | 'binary' | 'none';
 
@@ -421,7 +433,7 @@ export const WebSocketTester: React.FC<WebSocketTesterProps> = ({
           const firstPath = routes[0].path;
           const initialProto =
             (routes[0] as any).protocol === 'socketio' ||
-            firstPath.includes('socket.io')
+            isSocketIoRoutePath(firstPath)
               ? 'socketio'
               : 'ws';
           setProtocol(initialProto);
@@ -913,7 +925,7 @@ export const WebSocketTester: React.FC<WebSocketTesterProps> = ({
           namespace = '/';
         } else {
           const matchingRoute = wsRoutes.find((r) => r.path === normPath);
-          if (matchingRoute && matchingRoute.path.includes('socket.io')) {
+          if (matchingRoute && isSocketIoRoutePath(matchingRoute.path)) {
             enginePath = normPath;
             namespace = '/';
           } else {

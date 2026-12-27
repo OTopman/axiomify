@@ -92,11 +92,23 @@ export function escapeDoubleQuoted(text: string): string {
 }
 
 export function escapeDartString(text: string): string {
-  return escapeSingleQuoted(text).replace(/\$/g, '\\$');
+  assertSafeStringValue(text, 'string literal');
+  return text
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'")
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/\$/g, '\\$');
 }
 
 export function escapeKotlinString(text: string): string {
-  return escapeDoubleQuoted(text).replace(/\$/g, '\\$');
+  assertSafeStringValue(text, 'string literal');
+  return text
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/\$/g, '\\$');
 }
 
 export function escapeSwiftString(text: string): string {

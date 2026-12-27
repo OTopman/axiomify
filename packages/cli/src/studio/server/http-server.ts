@@ -227,6 +227,7 @@ export function createStudioServer(options: StudioServerOptions): Server {
   const pathsToTry = [
     join(__dirname, '../ui-dist'),
     join(__dirname, '../../ui-dist'),
+    join(__dirname, '../../../ui-dist'),
     join(__dirname, '../../../../ui-dist'),
   ];
   let uiDistPath = '';
@@ -357,9 +358,12 @@ export function createStudioServer(options: StudioServerOptions): Server {
               res.writeHead(200, staticHeaders);
               res.end(data);
               return;
-            } catch (err) {
-              res.writeHead(500);
-              res.end(`Internal Server Error: ${String(err)}`);
+            } catch {
+              res.writeHead(500, {
+                'Content-Type': 'text/plain; charset=utf-8',
+                'Cache-Control': 'no-store',
+              });
+              res.end('Internal Server Error');
               return;
             }
           }

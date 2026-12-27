@@ -1243,5 +1243,92 @@ describe('Dispatcher — ValidatingResponse and error dev stack', () => {
       expect(sentFrames).toHaveLength(1);
       expect(returned).toBe(true);
     });
+
+    it('ValidatingResponse delegates and guards setTrailer, sseSend(meta), and sse() async iterable', async () => {
+      const { z } = await import('zod');
+      const app = new Axiomify();
+      const setTrailerSpy = vi.fn();
+      const sseSendSpy = vi.fn();
+      const sseSpy = vi.fn().mockResolvedValue(undefined);
+
+      app.route({
+        method: 'GET',
+        path: '/val-trailer-sse',
+        schema: { response: z.object({ ok: z.boolean() }) },
+        handler: async (_req, res: any) => {
+          res.setTrailer('X-Digest', 'abc');
+          res.sseSend({ n: 1 }, 'tick', { id: '1', retry: 1000 });
+          await res.sse((async function* () {})(), { heartbeatMs: 2500 });
+          res.send({ ok: true });
+        },
+      });
+
+      const capableRes: any = {
+        status: vi.fn().mockReturnThis(),
+        header: vi.fn().mockReturnThis(),
+        getHeader: vi.fn(),
+        removeHeader: vi.fn().mockReturnThis(),
+        setTrailer: setTrailerSpy,
+        sseInit: vi.fn(),
+        sseSend: sseSendSpy,
+        sse: sseSpy,
+        send: vi.fn(),
+        sendRaw: vi.fn(),
+        stream: vi.fn(),
+        capabilities: { sse: true, streaming: true, trailers: true },
+        statusCode: 200,
+        headersSent: false,
+        raw: {},
+      };
+      await app.handle(
+        makeAxiomifyReq({ path: '/val-trailer-sse' }),
+        capableRes,
+      );
+      expect(setTrailerSpy).toHaveBeenCalledWith('X-Digest', 'abc');
+      expect(sseSendSpy).toHaveBeenCalledWith({ n: 1 }, 'tick', {
+        id: '1',
+        retry: 1000,
+      });
+      expect(sseSpy).toHaveBeenCalledOnce();
+
+      // Unsupported adapter throws clear errors through ValidatingResponse
+      let trailerErr: Error | undefined;
+      let sseErr: Error | undefined;
+      const app2 = new Axiomify();
+      app2.route({
+        method: 'GET',
+        path: '/no-cap',
+        schema: { response: z.object({ ok: z.boolean() }) },
+        handler: async (_req, res: any) => {
+          try {
+            res.setTrailer('X-A', '1');
+          } catch (e: any) {
+            trailerErr = e;
+          }
+          try {
+            await res.sse((async function* () {})());
+          } catch (e: any) {
+            sseErr = e;
+          }
+          res.send({ ok: true });
+        },
+      });
+      const bareRes: any = {
+        status: vi.fn().mockReturnThis(),
+        header: vi.fn().mockReturnThis(),
+        getHeader: vi.fn(),
+        removeHeader: vi.fn().mockReturnThis(),
+        send: vi.fn(),
+        sendRaw: vi.fn(),
+        stream: vi.fn(),
+        capabilities: { sse: false, streaming: false, trailers: false },
+        statusCode: 200,
+        headersSent: false,
+        raw: {},
+      };
+      await app2.handle(makeAxiomifyReq({ path: '/no-cap' }), bareRes);
+      expect(trailerErr?.message).toMatch(/trailers/i);
+      expect(sseErr?.message).toMatch(/SSE/i);
+    });
   });
 });

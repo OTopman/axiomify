@@ -259,4 +259,119 @@ describe('Axiomify.register() — plugin encapsulation & scoped DI', () => {
 
     expect(seenWs).toEqual(['/realtime/feed']);
   });
+
+  it('covers scoped DI sealing/duplicates, vault scope, group/use/ws helpers, and prefix unmatched onError/onClose', async () => {
+    const app = new Axiomify();
+    const trace: string[] = [];
+    let leakedProvide!: (token: string, val: unknown) => void;
+
+    const modA = {
+      name: 'scoped-mod-a',
+      register: (scopedApp: any, ctx: any) => {
+        ctx.provide('fromModA', 'okA');
+        scopedApp.route({
+          method: 'GET',
+          path: '/mod-a',
+          handler: (_req: any, res: any) =>
+            res.send({ v: scopedApp.resolve('fromModA') }),
+        });
+      },
+    };
+
+    app.register(
+      (scope, ctx) => {
+        leakedProvide = ctx.provide;
+        ctx.provide('svc', 1);
+        expect(() => ctx.provide('svc', 2)).toThrow(/already registered/i);
+        expect(() => ctx.resolve('missing-token')).toThrow(/unregistered/i);
+        expect(ctx.vault.scope('mod', () => 'in-vault-scope')).toBe(
+          'in-vault-scope',
+        );
+
+        scope.use((s) => {
+          s.route({
+            method: 'GET',
+            path: '/fn-use',
+            handler: (_req, res) => res.send({ fn: true }),
+          });
+        });
+        scope.use(modA);
+        scope.use([modA]); // duplicate module ignored
+
+        scope.group('/sub', (g) => {
+          g.route({
+            method: 'GET',
+            path: '/leaf',
+            handler: (_req, res) => res.send({ leaf: true }),
+          });
+        });
+        scope.group('/sub2', { plugins: [] }, (g) => {
+          g.route({
+            method: 'GET',
+            path: '/leaf2',
+            handler: (_req, res) => res.send({ leaf2: true }),
+          });
+        });
+        expect(() => (scope.group as any)('/broken', {})).toThrow(
+          /callback is required/i,
+        );
+
+        scope.addHook('onError', () => {
+          trace.push('prefixed:onError');
+        });
+        scope.addHook('onClose', () => {
+          trace.push('prefixed:onClose');
+        });
+        scope.addHook('onRequest', (req) => {
+          if (req.path === '/api/fail-early') {
+            throw new Error('early-boom');
+          }
+        });
+      },
+      { prefix: '/api' },
+    );
+
+    // Prefix-less ws + group inside register
+    app.register((scope) => {
+      scope.ws({ path: '/bare-ws', open: () => {} });
+      scope.group('/bare-grp', (g) => {
+        g.route({
+          method: 'GET',
+          path: '/ok',
+          handler: (_req, res) => res.send({ ok: true }),
+        });
+      });
+    });
+
+    const r1 = makeRes();
+    await app.handle(makeReq({ path: '/api/mod-a', url: '/api/mod-a' }), r1);
+    expect(r1.lastData).toEqual({ v: 'okA' });
+
+    const r2 = makeRes();
+    await app.handle(
+      makeReq({ path: '/api/sub/leaf', url: '/api/sub/leaf' }),
+      r2,
+    );
+    expect(r2.lastData).toEqual({ leaf: true });
+
+    // Unmatched route under /api triggers prefixed onError (early-boom) and onClose
+    trace.length = 0;
+    await app.handle(
+      makeReq({ path: '/api/fail-early', url: '/api/fail-early' }),
+      makeRes(),
+    );
+    expect(trace).toEqual(['prefixed:onError', 'prefixed:onClose']);
+
+    // Unmatched route outside /api must NOT trigger prefixed onError/onClose
+    trace.length = 0;
+    await app.handle(
+      makeReq({ path: '/outside-404', url: '/outside-404' }),
+      makeRes(),
+    );
+    expect(trace).toEqual([]);
+
+    // Sealed DI container rejects provide after build/bootstrap
+    app.build();
+    expect(() => leakedProvide('late', 1)).toThrow(/sealed/i);
+  });
 });

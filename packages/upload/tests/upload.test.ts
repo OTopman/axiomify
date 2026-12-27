@@ -1,5 +1,5 @@
-import { describe, expect, it, vi, afterEach } from 'vitest';
 import { unlink } from 'fs/promises';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useUpload } from '../src/index';
 
 // 1. Mock fs & fs/promises
@@ -258,5 +258,66 @@ describe('Upload handler — rejection paths', () => {
     const rejected =
       sentStatus === 400 || sentStatus === 500 || sentStatus === undefined;
     expect(rejected).toBe(true);
+  });
+
+  it('sniffs SVG with XML prologs/comments/DOCTYPE in linear time (no exponential ReDoS)', async () => {
+    const { open } = await import('fs/promises');
+    const mockApp = { addHook: vi.fn() } as any;
+    useUpload(mockApp);
+    const onPreHandler = mockApp.addHook.mock.calls[0][1];
+
+    const runWithHeader = async (content: string) => {
+      vi.mocked(open).mockResolvedValueOnce({
+        read: vi.fn(async (buf: Buffer) => {
+          const src = Buffer.from(content, 'utf8');
+          src.copy(buf, 0, 0, Math.min(src.length, buf.length));
+          return { bytesRead: Math.min(src.length, buf.length) };
+        }),
+        close: vi.fn().mockResolvedValue(undefined),
+      } as any);
+
+      const mockReq: any = {
+        headers: { 'content-type': 'multipart/form-data; boundary=---b' },
+        stream: { pipe: vi.fn() },
+        raw: { socket: { destroy: vi.fn() } },
+      };
+      const p = onPreHandler(mockReq, {} as any, {
+        route: {
+          schema: {
+            files: {
+              avatar: {
+                accept: ['image/png'],
+                maxSize: 100_000,
+                autoSaveTo: '/tmp',
+              },
+            },
+          },
+        },
+      });
+      busboyHandlers['file'](
+        'avatar',
+        { on: vi.fn(), resume: vi.fn() },
+        {
+          filename: 'fake.png',
+          mimeType: 'image/png',
+        },
+      );
+      busboyHandlers['finish']();
+      return p;
+    };
+
+    // SVG disguised with XML prolog + multiple comments + DOCTYPE must be detected & rejected for image/png
+    await expect(
+      runWithHeader(
+        '<?xml version="1.0"?><!-- a --><!-- b --><!DOCTYPE svg><svg xmlns="http://www.w3.org/2000/svg"></svg>',
+      ),
+    ).rejects.toThrow();
+
+    // ReDoS payload: many repetitions of '--><!--' must finish in <100ms
+    const start = performance.now();
+    await expect(
+      runWithHeader('<?xml<!--' + '--><!--'.repeat(400)),
+    ).rejects.toThrow();
+    expect(performance.now() - start).toBeLessThan(200);
   });
 });
