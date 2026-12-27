@@ -1,6 +1,9 @@
 import { EventEmitter } from 'node:events';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import http from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -240,6 +243,25 @@ describe('Studio HTTP server helpers, debugger, ws-tester & ws-proxy security ed
   });
 
   it('enforces Host check, CORS preflight, and 404 on missing /_next/ assets in createStudioServer', async () => {
+    // Use an isolated temporary Studio UI bundle so this test does not depend
+    // on `npm run build:studio-ui` having populated `packages/cli/ui-dist/_next`.
+    const tmpUiDist = mkdtempSync(join(tmpdir(), 'axiomify-studio-ui-'));
+    mkdirSync(join(tmpUiDist, '_next', 'static', 'chunks'), {
+      recursive: true,
+    });
+    writeFileSync(
+      join(tmpUiDist, 'index.html'),
+      '<!DOCTYPE html><html><head><script src="/_next/static/chunks/app.js"></script></head><body></body></html>',
+    );
+    writeFileSync(
+      join(tmpUiDist, '_next', 'static', 'chunks', 'app.js'),
+      'console.log("studio");',
+    );
+    writeFileSync(
+      join(tmpUiDist, 'favicon.svg'),
+      '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+    );
+
     const router = new StudioRouter();
     let port = 0;
     const server = await new Promise<http.Server>((resolve) => {
@@ -247,6 +269,7 @@ describe('Studio HTTP server helpers, debugger, ws-tester & ws-proxy security ed
         port: 0,
         router,
         token: 'tok-123',
+        uiDistPath: tmpUiDist,
         onReady: (p) => {
           port = p;
           resolve(srv);
@@ -316,6 +339,7 @@ describe('Studio HTTP server helpers, debugger, ws-tester & ws-proxy security ed
       );
     } finally {
       await new Promise<void>((r) => server.close(() => r()));
+      rmSync(tmpUiDist, { recursive: true, force: true });
     }
   });
 });

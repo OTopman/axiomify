@@ -30,6 +30,8 @@ export interface StudioServerOptions {
   onReady?: (port: number, url: string) => void;
   /** Optional static fallback HTML. */
   indexHtml?: string;
+  /** Optional override for the pre-built Studio UI directory (defaults to auto-discovery). */
+  uiDistPath?: string;
   /** Optional security token to restrict API and WebSocket access. */
   token?: string;
 }
@@ -231,10 +233,16 @@ export function createStudioServer(options: StudioServerOptions): Server {
     join(__dirname, '../../../../ui-dist'),
   ];
   let uiDistPath = '';
-  for (const p of pathsToTry) {
-    if (validateStudioBundle(p)) {
-      uiDistPath = p;
-      break;
+  if (options.uiDistPath) {
+    if (validateStudioBundle(options.uiDistPath)) {
+      uiDistPath = options.uiDistPath;
+    }
+  } else {
+    for (const p of pathsToTry) {
+      if (validateStudioBundle(p)) {
+        uiDistPath = p;
+        break;
+      }
     }
   }
 

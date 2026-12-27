@@ -47,10 +47,14 @@ jobs:
         run: |
           npm audit --audit-level=high || true
           npm run check
-          npm run coverage
 
       - name: Build Packages
         run: npm run build
+
+      - name: Typecheck & Coverage
+        run: |
+          npm run typecheck
+          npm run coverage
 
       - name: Validate published package size
         run: npm run check:package-size
