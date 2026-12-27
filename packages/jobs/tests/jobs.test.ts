@@ -414,7 +414,7 @@ describe('Axiomify Distributed Jobs', () => {
       defaultRetryDelayMs: 10,
     });
 
-    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => { });
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
     vi.spyOn(scheduler, 'enqueue').mockRejectedValue(
       new Error('Enqueue failed'),
@@ -424,14 +424,14 @@ describe('Axiomify Distributed Jobs', () => {
     saga.addStep(
       'step1',
       async () => ({ ok: true }),
-      async () => { },
+      async () => {},
     );
     saga.addStep(
       'step2',
       async () => {
         throw new Error('Crash');
       },
-      async () => { },
+      async () => {},
     );
 
     await saga.execute({});
@@ -593,7 +593,7 @@ describe('Axiomify Distributed Jobs', () => {
         this.keysCalled = true;
         return Array.from(this.store.keys());
       }
-      public async evalsha() { }
+      public async evalsha() {}
       public async eval(script: string, numkeys: number, ...args: string[]) {
         const lockKey = args[0] || '';
         const rawJob = this.store.get(lockKey);
@@ -1228,7 +1228,7 @@ describe('Axiomify Distributed Jobs', () => {
     vi.spyOn(storage, 'acquireNext').mockRejectedValue(
       new Error('DB connection lost'),
     );
-    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => { });
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
     scheduler.start();
     await new Promise((resolve) => setTimeout(resolve, 15));
@@ -1249,7 +1249,7 @@ describe('Axiomify Distributed Jobs', () => {
     saga.addStep(
       'step1',
       async (ctx) => 'result1',
-      async () => { },
+      async () => {},
     );
     const result = await saga.execute({ input: 1 });
 
@@ -1329,7 +1329,7 @@ describe('Axiomify Distributed Jobs', () => {
       public async mget(keys: string[]) {
         return keys.map((k) => this.store.get(k) || null);
       }
-      public async zrem(key: string, member: string) { }
+      public async zrem(key: string, member: string) {}
       // eval is required for atomic job locking
       public async eval(
         script:
@@ -1542,7 +1542,7 @@ describe('Axiomify Distributed Jobs', () => {
     });
 
     await scheduler.enqueue('slow-drain-job', {});
-    const consoleSpy = vi.spyOn(console, 'warn').mockImplementation(() => { });
+    const consoleSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
     scheduler.start();
     const startDeadline = Date.now() + 2000;
@@ -1567,7 +1567,7 @@ describe('Axiomify Distributed Jobs', () => {
       maxConcurrency: 1,
       pollIntervalMs: 5,
     });
-    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => { });
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     (scheduler as any).checkCronSchedules = vi
       .fn()
       .mockRejectedValue(new Error('Cron config corruption'));
@@ -1627,7 +1627,7 @@ describe('Axiomify Distributed Jobs', () => {
       async () => {
         throw new Error('step2 failed');
       },
-      async () => { },
+      async () => {},
     );
 
     const result = await saga.execute({ input: 123 });
@@ -1684,9 +1684,9 @@ describe('Axiomify Distributed Jobs', () => {
   it('should support different Redis client styles for clear and acquireNext', async () => {
     // 1. node-redis v4 style with scanIterator for clear
     const mockClientV4 = {
-      scanIterator: () => { },
+      scanIterator: () => {},
       smembers: async () => ['job-1'],
-      del: async () => { },
+      del: async () => {},
     };
     const storageV4 = new RedisJobStorage(mockClientV4);
     await storageV4.clear();
@@ -1702,7 +1702,7 @@ describe('Axiomify Distributed Jobs', () => {
         }
         return { cursor: '0', keys: ['axiomify:queue:y'] };
       },
-      del: async () => { },
+      del: async () => {},
     };
     const storageObjectScan = new RedisJobStorage(mockClientObjectScan);
     await storageObjectScan.clear();
@@ -1714,7 +1714,7 @@ describe('Axiomify Distributed Jobs', () => {
       scan: async () => {
         throw new Error('Redis scan error');
       },
-      del: async () => { },
+      del: async () => {},
     };
     const storageThrowScan = new RedisJobStorage(mockClientThrowScan);
     await storageThrowScan.clear();
@@ -1751,7 +1751,7 @@ describe('Axiomify Distributed Jobs', () => {
           status: 'running',
         });
       },
-      zrem: async () => { },
+      zrem: async () => {},
     };
     const storageSorted = new RedisJobStorage(mockRedisSorted);
     const acquired = await storageSorted.acquireNext('q', 5000);
@@ -1761,10 +1761,10 @@ describe('Axiomify Distributed Jobs', () => {
   it('should warn when overwriting a registered job handler', () => {
     const storage = new MemoryJobStorage();
     const scheduler = new JobScheduler(storage);
-    const consoleSpy = vi.spyOn(console, 'warn').mockImplementation(() => { });
+    const consoleSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
-    scheduler.register('job-dup', () => { });
-    scheduler.register('job-dup', () => { });
+    scheduler.register('job-dup', () => {});
+    scheduler.register('job-dup', () => {});
 
     expect(consoleSpy).toHaveBeenCalledWith(
       expect.stringContaining(
@@ -1846,7 +1846,7 @@ describe('Axiomify Distributed Jobs', () => {
         }
         return ['0', []];
       },
-      del: async () => { },
+      del: async () => {},
     };
     const storageArrayScan = new RedisJobStorage(mockClientArrayScan);
     await storageArrayScan.clear();
@@ -1858,17 +1858,17 @@ describe('Axiomify Distributed Jobs', () => {
       scan: async () => {
         return 'unexpected-string';
       },
-      del: async () => { },
+      del: async () => {},
     };
     const storageStringScan = new RedisJobStorage(mockClientStringScan);
     await storageStringScan.clear();
 
     // 3. ScanIterator + scan combined (to hit scanIterator check on line 438)
     const mockClientCombined = {
-      scan: () => { },
-      scanIterator: () => { },
+      scan: () => {},
+      scanIterator: () => {},
       smembers: async () => [],
-      del: async () => { },
+      del: async () => {},
     };
     const storageCombined = new RedisJobStorage(mockClientCombined);
     await storageCombined.clear();
@@ -1959,7 +1959,7 @@ describe('Axiomify Distributed Jobs', () => {
         }
         return JSON.stringify({ id: 'job-success', status: 'running' });
       },
-      zrem: async () => { },
+      zrem: async () => {},
     };
     const storageEvalThrow = new RedisJobStorage(mockRedisEvalThrow);
     const acquiredThrow = await storageEvalThrow.acquireNext('q', 5000);
@@ -1982,7 +1982,7 @@ describe('Axiomify Distributed Jobs', () => {
         queue: 'otel-fail-queue',
         pollIntervalMs: 5,
       });
-      scheduler.register('otel-job', () => { });
+      scheduler.register('otel-job', () => {});
       await scheduler.enqueue('otel-job', {});
       scheduler.start();
       await new Promise((resolve) => setTimeout(resolve, 15));
@@ -2119,7 +2119,7 @@ describe('Axiomify Distributed Jobs', () => {
     scheduler.on('retry', (job) => events.push(`retry:${job.name}`));
     scheduler.on('failed', (job) => events.push(`failed:${job.name}`));
 
-    scheduler.register('success-job', () => { });
+    scheduler.register('success-job', () => {});
     let attempt = 0;
     scheduler.register('retry-fail-job', () => {
       attempt++;
@@ -2175,7 +2175,7 @@ describe('Axiomify Distributed Jobs', () => {
       lockDurationMs: 10000,
     });
 
-    scheduler.register('compat-job', () => { });
+    scheduler.register('compat-job', () => {});
     await scheduler.enqueue('compat-job', {});
 
     scheduler.start();
@@ -2678,10 +2678,10 @@ describe('Axiomify Distributed Jobs', () => {
       set: async function (key: string, value: string) {
         this.store.set(key, value);
       },
-      sadd: async function () { },
-      srem: async function () { },
-      zadd: async function () { },
-      zrem: async function () { },
+      sadd: async function () {},
+      srem: async function () {},
+      zadd: async function () {},
+      zrem: async function () {},
     };
 
     const storage = new RedisJobStorage(mockRedis as any);

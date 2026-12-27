@@ -2,7 +2,7 @@
   "name": "@axiomify/studio-ui",
   "description": "Interactive Next.js/React developer control-plane UI bundled with @axiomify/cli Studio.",
   "private": true,
-  "version": "7.3.0",
+  "version": "7.2.0",
   "type": "module",
   "scripts": {
     "dev": "next dev",

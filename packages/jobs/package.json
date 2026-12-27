@@ -1,6 +1,6 @@
 {
   "name": "@axiomify/jobs",
-  "version": "7.3.0",
+  "version": "7.2.0",
   "description": "Distributed Job Scheduler, Worker, and Saga Coordinator for Axiomify.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -49,7 +49,7 @@
     }
   },
   "devDependencies": {
-    "@axiomify/core": "^7.3.0",
+    "@axiomify/core": "^7.2.0",
     "tsup": "^8.5.1",
     "typescript": "^6.0.2"
   },

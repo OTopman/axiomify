@@ -51,7 +51,7 @@ function loadPackage(pkgName: string): any {
   } catch {
     throw new Error(
       `[Axiomify Tracing] Missing package "${pkgName}". Please run:\n` +
-      `  npm install @opentelemetry/api @opentelemetry/sdk-trace @opentelemetry/context-async-hooks @opentelemetry/sdk-metrics @opentelemetry/sdk-logs @opentelemetry/exporter-trace-otlp-http @opentelemetry/exporter-metrics-otlp-http @opentelemetry/exporter-logs-otlp-http @opentelemetry/resources @opentelemetry/semantic-conventions`,
+        `  npm install @opentelemetry/api @opentelemetry/sdk-trace @opentelemetry/context-async-hooks @opentelemetry/sdk-metrics @opentelemetry/sdk-logs @opentelemetry/exporter-trace-otlp-http @opentelemetry/exporter-metrics-otlp-http @opentelemetry/exporter-logs-otlp-http @opentelemetry/resources @opentelemetry/semantic-conventions`,
     );
   }
 }
@@ -285,11 +285,11 @@ export function setupTelemetry(app: Axiomify) {
       const methods =
         proto && proto !== Object.prototype
           ? Object.getOwnPropertyNames(proto).filter(
-            (k) => k !== 'constructor' && typeof service[k] === 'function',
-          )
+              (k) => k !== 'constructor' && typeof service[k] === 'function',
+            )
           : Object.keys(service).filter(
-            (k) => typeof service[k] === 'function',
-          );
+              (k) => typeof service[k] === 'function',
+            );
 
       for (const method of methods) {
         const original = service[method];

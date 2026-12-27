@@ -1,25 +1,5 @@
 # @axiomify/core
 
-## 7.3.0
-
-### Minor Changes
-
-- ### Features & Ecosystem Enhancements
-  - **Core Encapsulation (`app.register`):** Scoped DI containers (`encapsulate: true/false`), route prefixes, and strict hook isolation (`onRequest`, `onPreHandler`, `onPostHandler`, `onError`, `onClose`) with zero hot-path overhead when unused.
-  - **Transport Enhancements (`@axiomify/native`):** Unix domain socket (`socketPath`) support with safe stale-socket cleanup, rolling worker restarts (`SIGUSR2`), HTTP/2 trailing headers (`res.setTrailer()`), and typed async-iterable SSE helper (`res.sse()`).
-  - **Auth & Security Extensions (`@axiomify/auth`, `@axiomify/security`, `@axiomify/helmet`):** Password hashing (`scrypt` / PBKDF2 with timing-safe verification), RBAC/permission guards, TOTP 2FA, Redis-backed revocation/state store, signed double-submit cookie CSRF protection (`useCsrf`), structured CSP directives with per-request cryptographic nonces, Permissions-Policy objects, and `Reporting-Endpoints`.
-  - **Uploads, Static, GraphQL, OpenAPI & Testing:** Pluggable upload storage backends (`MemoryUploadStorage`, `StreamUploadStorage`, `DiskUploadStorage`), precompressed Brotli/Gzip serving in `@axiomify/static`, GraphQL Automatic Persisted Queries (APQ) and subscriptions, OpenAPI 3.1 response examples/header schemas, WebSocket & streaming test helpers in `@axiomify/testing`, and new `graphql-api`, `realtime-api`, and `saas-api` starters.
-
-  ### Performance Optimizations (Zero Security Compromises)
-  - **Zero-Promise Sync Fast-Path (`@axiomify/core`, `@axiomify/native`):** Synchronous-first `HookManager` (cached snapshots, zero `.slice()` / Promise allocation for sync hooks), straight-line `RequestDispatcher.handleMatchedRouteFast`, and direct sync uWS writes inside uWS's auto-corked `onHttp` callback.
-  - **Allocation-Minimal Request/Response (`@axiomify/native`):** Truly lazy `req.stream`, `req.state`, `req.headers`, `req.ip`, `req.query`, `req.params`, and `req.signal` (fixing eager `AbortController` creation in dispatcher), callback-based single-chunk body parsing, lazy `O(1)` response header map with bounded validated header-name cache and SIMD CR/LF/NUL validation — cutting peak RSS under load by ~44%.
-  - **Single-Pass AJV & Stackless 400 Fast-Path (`@axiomify/core`):** Lazy AJV loading, allowlisted single-pass compiled AJV (`removeAdditional: true`) for pure-structural Zod v4 schemas, precomputed coercion plans, and stackless 400 validation responses when no `onError` hooks are registered.
-  - **Zero-Deopt Security Middleware (`@axiomify/helmet`, `@axiomify/security`):** Replaced per-request `Object.defineProperty` wrappers in Helmet with native `_applyHelmetFast` + late-header blocking (`2.0×–2.9×` faster than Fastify+Helmet), synchronous `useSecurity` hook with empty query/params skipping, combined default bot-UA regex, and sound trigger-character guards for XSS/null-byte sanitization.
-
-  ### Security & Reliability Fixes
-  - Hardened error masking, late response header stripping, reverse-proxy trust validation, upload cleanup, and Wycheproof JWT / fuzzing test suites across cookies, query parser, body parser, HTTP smuggling, and static serving.
-  - Aligned `@axiomify/ws` room-authorization error frames, tests, and documentation to `{ event: 'error', message: 'Unauthorized', code: 'ROOM_JOIN_FORBIDDEN' }`.
-
 ## 7.2.0
 
 ### Minor Changes
