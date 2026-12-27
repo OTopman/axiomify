@@ -3,4 +3,5 @@ dist/
 coverage/
 axiomify-client.js
 axiomify-env.d.ts
+next-env.d.ts
 *.min.js
