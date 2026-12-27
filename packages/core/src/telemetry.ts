@@ -29,6 +29,16 @@ function getRuntimeRequire(): NodeRequire | undefined {
   return undefined;
 }
 
+function loadOptionalPackage(pkgName: string): any | undefined {
+  const runtimeRequire = getRuntimeRequire();
+  if (!runtimeRequire) return undefined;
+  try {
+    return runtimeRequire(pkgName);
+  } catch {
+    return undefined;
+  }
+}
+
 function loadPackage(pkgName: string): any {
   const runtimeRequire = getRuntimeRequire();
   if (!runtimeRequire) {
@@ -41,18 +51,23 @@ function loadPackage(pkgName: string): any {
   } catch {
     throw new Error(
       `[Axiomify Tracing] Missing package "${pkgName}". Please run:\n` +
-        `  npm install @opentelemetry/api @opentelemetry/api-logs @opentelemetry/sdk-trace-node @opentelemetry/sdk-metrics @opentelemetry/sdk-logs @opentelemetry/exporter-trace-otlp-http @opentelemetry/exporter-metrics-otlp-http @opentelemetry/exporter-logs-otlp-http @opentelemetry/resources @opentelemetry/semantic-conventions`,
+      `  npm install @opentelemetry/api @opentelemetry/sdk-trace @opentelemetry/context-async-hooks @opentelemetry/sdk-metrics @opentelemetry/sdk-logs @opentelemetry/exporter-trace-otlp-http @opentelemetry/exporter-metrics-otlp-http @opentelemetry/exporter-logs-otlp-http @opentelemetry/resources @opentelemetry/semantic-conventions`,
     );
   }
 }
 
 export function setupTelemetry(app: Axiomify) {
-  // Load standard OTel packages dynamically to prevent core package bloat
+  // Load standard OTel packages dynamically to prevent core package bloat.
+  // Supports both OpenTelemetry JS v3 (@opentelemetry/sdk-trace + api.logs)
+  // and v2 (@opentelemetry/sdk-trace-node + @opentelemetry/api-logs).
   const api = loadPackage('@opentelemetry/api');
-  const apiLogs = loadPackage('@opentelemetry/api-logs');
-  const { NodeTracerProvider, SimpleSpanProcessor } = loadPackage(
-    '@opentelemetry/sdk-trace-node',
-  );
+  const logsApi = api.logs ?? loadPackage('@opentelemetry/api-logs').logs;
+  const traceSdk =
+    loadOptionalPackage('@opentelemetry/sdk-trace') ??
+    loadPackage('@opentelemetry/sdk-trace-node');
+  const TracerProviderCtor =
+    traceSdk.TracerProvider ?? traceSdk.NodeTracerProvider;
+  const { SimpleSpanProcessor } = traceSdk;
   const { MeterProvider, PeriodicExportingMetricReader } = loadPackage(
     '@opentelemetry/sdk-metrics',
   );
@@ -133,11 +148,23 @@ export function setupTelemetry(app: Axiomify) {
 
   // 2. Setup Tracer
   const traceExporter = new OTLPTraceExporter(traceExporterOptions);
-  const tracerProvider = new NodeTracerProvider({
+  const tracerProvider = new TracerProviderCtor({
     resource,
     spanProcessors: [new SimpleSpanProcessor(traceExporter)],
   });
-  tracerProvider.register();
+  if (typeof tracerProvider.register === 'function') {
+    tracerProvider.register();
+  } else {
+    const asyncHooks = loadOptionalPackage(
+      '@opentelemetry/context-async-hooks',
+    );
+    if (asyncHooks?.AsyncLocalStorageContextManager) {
+      const contextManager = new asyncHooks.AsyncLocalStorageContextManager();
+      contextManager.enable();
+      api.context.setGlobalContextManager(contextManager);
+    }
+    api.trace.setGlobalTracerProvider(tracerProvider);
+  }
 
   // 3. Setup Metrics
   const metricExporter = new OTLPMetricExporter(metricExporterOptions);
@@ -158,7 +185,7 @@ export function setupTelemetry(app: Axiomify) {
     resource,
     processors: [new SimpleLogRecordProcessor(logExporter)],
   });
-  apiLogs.logs.setGlobalLoggerProvider(loggerProvider);
+  logsApi.setGlobalLoggerProvider(loggerProvider);
 
   // Hook standard logs, errors, and writes to emit to OpenTelemetry Logs
   if (!(globalThis as any).__axiomifyOtelLogsInstrumented) {
@@ -258,11 +285,11 @@ export function setupTelemetry(app: Axiomify) {
       const methods =
         proto && proto !== Object.prototype
           ? Object.getOwnPropertyNames(proto).filter(
-              (k) => k !== 'constructor' && typeof service[k] === 'function',
-            )
+            (k) => k !== 'constructor' && typeof service[k] === 'function',
+          )
           : Object.keys(service).filter(
-              (k) => typeof service[k] === 'function',
-            );
+            (k) => typeof service[k] === 'function',
+          );
 
       for (const method of methods) {
         const original = service[method];

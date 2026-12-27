@@ -438,7 +438,8 @@ export function useUpload(app: Axiomify, options: UseUploadOptions = {}): void {
 
               activeStorage = config.storage ?? defaultStorage;
 
-              const safeOriginal = sanitizeFilename(info.filename);
+              const rawFilename = info.filename ?? 'upload';
+              const safeOriginal = sanitizeFilename(rawFilename);
               let finalName = safeOriginal;
               if (config.rename) {
                 const renamed = await config.rename(
@@ -518,7 +519,7 @@ export function useUpload(app: Axiomify, options: UseUploadOptions = {}): void {
 
               storedRef = await activeStorage.put(sourceStream, {
                 fieldName: fieldname,
-                originalName: info.filename,
+                originalName: rawFilename,
                 savedName: finalName,
                 mimeType: info.mimeType,
                 maxSize: config.maxSize,
@@ -557,7 +558,7 @@ export function useUpload(app: Axiomify, options: UseUploadOptions = {}): void {
               }
 
               const uploadedFile: UploadedFile = {
-                originalName: info.filename,
+                originalName: rawFilename,
                 savedName: finalName,
                 path: storedRef.path,
                 size: storedRef.size || byteCount,

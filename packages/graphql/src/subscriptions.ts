@@ -404,7 +404,10 @@ export function registerGraphQLSubscriptions<
           // are handled concurrently without blocking.
           void (async () => {
             try {
-              while (!state.closed && state.subscriptions.get(id) === iterator) {
+              while (
+                !state.closed &&
+                state.subscriptions.get(id) === iterator
+              ) {
                 const { value, done } = await iterator.next();
                 if (
                   done ||
