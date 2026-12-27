@@ -179,6 +179,7 @@ export class RequestDispatcher {
         hooks.onPreHandler.length === 0 &&
         hooks.onPostHandler.length === 0 &&
         hooks.onClose.length === 0 &&
+        hooks.onError.length === 0 &&
         compiledState.pipeline.length === 1
       ) {
         if (params !== undefined && req.params !== params) {

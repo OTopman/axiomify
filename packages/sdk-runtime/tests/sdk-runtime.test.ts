@@ -1684,5 +1684,87 @@ describe('@axiomify/sdk-runtime tests', () => {
         });
       }
     });
+
+    it('isolates AbortSignal-bearing concurrent GETs from shared deduplication and uses Node ws when headers are set', async () => {
+      // 1. Concurrent GETs where caller A carries an AbortSignal and caller B does not:
+      // aborting A must only reject A and never abort B.
+      let callIdx = 0;
+      const resolvers: Array<() => void> = [];
+      const mockFetch = vi.fn().mockImplementation((_url, init) => {
+        const myIdx = ++callIdx;
+        return new Promise((resolve, reject) => {
+          const onAbort = () => reject(new Error(`aborted-${myIdx}`));
+          init?.signal?.addEventListener('abort', onAbort, { once: true });
+          resolvers.push(() => {
+            init?.signal?.removeEventListener('abort', onAbort);
+            resolve({
+              ok: true,
+              status: 200,
+              headers: new Headers({ 'content-type': 'application/json' }),
+              json: async () => ({ call: myIdx }),
+            });
+          });
+        });
+      });
+
+      const client = new BaseClient({
+        baseUrl: 'https://api.example.com',
+        fetch: mockFetch,
+        retryConfig: { maxRetries: 0 },
+      });
+
+      const acA = new AbortController();
+      const pA = client.request({
+        path: '/shared',
+        method: 'GET',
+        signal: acA.signal,
+      });
+      const pB = client.request({ path: '/shared', method: 'GET' });
+
+      // Two independent fetches because pA carries an AbortSignal
+      await vi.waitFor(() => expect(resolvers.length).toBe(2));
+      acA.abort('cancel-A');
+      await expect(pA).rejects.toThrow('aborted-1');
+
+      resolvers[1]();
+      expect(await pB).toEqual({ call: 2 });
+
+      // Pre-aborted signal rejects even when cache is enabled
+      const cachedClient = new BaseClient({
+        baseUrl: 'https://api.example.com',
+        enableCache: true,
+        fetch: vi.fn().mockResolvedValue({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ v: 1 }),
+        }),
+      });
+      await cachedClient.request({ path: '/cached', method: 'GET' });
+      const preAc = new AbortController();
+      preAc.abort('already-cancelled');
+      await expect(
+        cachedClient.request({
+          path: '/cached',
+          method: 'GET',
+          signal: preAc.signal,
+        }),
+      ).rejects.toMatchObject({
+        name: 'AbortError',
+        message: 'already-cancelled',
+      });
+
+      // 2. WebSocketClient prefers Node `ws` (isNodeWs: true) when headers are supplied,
+      // even when globalThis.WebSocket is present (Node 22/24).
+      const GlobalWsMock = vi.fn();
+      (globalThis as any).WebSocket = GlobalWsMock;
+      const wsWithHeaders = new WebSocketClient('ws://127.0.0.1:1', {
+        headers: { Authorization: 'Bearer secret' },
+        maxRetries: 0,
+      });
+      const resolved = (wsWithHeaders as any).resolveWsImpl(true);
+      expect(resolved.isNodeWs).toBe(true);
+      expect(resolved.Impl).not.toBe(GlobalWsMock);
+    });
   });
 });

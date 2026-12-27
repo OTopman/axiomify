@@ -320,4 +320,68 @@ describe('Upload handler — rejection paths', () => {
     ).rejects.toThrow();
     expect(performance.now() - start).toBeLessThan(200);
   });
+
+  it('cleans up in-flight storage.put() uploads if another field rejects before put() resolves', async () => {
+    let resolvePut!: (ref: any) => void;
+    const deletedRefs: any[] = [];
+    const customStorage = {
+      put: vi.fn(
+        () =>
+          new Promise((resolve) => {
+            resolvePut = resolve;
+          }),
+      ),
+      delete: vi.fn(async (ref: any) => {
+        deletedRefs.push(ref);
+      }),
+    };
+
+    const mockApp = { addHook: vi.fn() } as any;
+    useUpload(mockApp, { storage: customStorage as any });
+    const onPreHandler = mockApp.addHook.mock.calls[0][1];
+    const onError = mockApp.addHook.mock.calls[1][1];
+
+    const mockReq: any = {
+      headers: { 'content-type': 'multipart/form-data; boundary=---b' },
+      stream: { pipe: vi.fn(), once: vi.fn() },
+      raw: { socket: { destroy: vi.fn() } },
+    };
+
+    const p = onPreHandler(mockReq, {} as any, {
+      route: {
+        schema: {
+          files: {
+            avatar: {
+              accept: ['image/png'],
+              maxSize: 100_000,
+              validateContent: false,
+            },
+          },
+        },
+      },
+    });
+
+    // File 1 starts an async put() that has not resolved yet
+    busboyHandlers['file'](
+      'avatar',
+      { on: vi.fn(), resume: vi.fn() },
+      { filename: 'a.png', mimeType: 'image/png' },
+    );
+    // File 2 is an unexpected field -> rejects the request immediately
+    busboyHandlers['file'](
+      'unexpected',
+      { on: vi.fn(), resume: vi.fn() },
+      { filename: 'bad.txt', mimeType: 'text/plain' },
+    );
+
+    await expect(p).rejects.toThrow(/Invalid or unexpected file field/);
+
+    // Error hook runs cleanup while File 1's put() is still pending
+    const cleanupPromise = onError(new Error('rejected'), mockReq, {} as any);
+    // Now File 1's put() resolves late
+    resolvePut({ key: 'late-upload-1', size: 128 });
+    await cleanupPromise;
+
+    expect(deletedRefs).toContainEqual({ key: 'late-upload-1', size: 128 });
+  });
 });

@@ -25,16 +25,28 @@ export class BaseClient {
     const currentReq = await this.interceptors.runRequestInterceptors(req);
     const headers = await this.createHeaders(currentReq);
     const isGet = currentReq.method === 'GET';
+    const canDedupe = isGet && !currentReq.signal;
     const cacheKey = this.createCacheKey(currentReq, headers);
 
     // 1. Caching Check
     if (this.config.enableCache && isGet) {
+      if (currentReq.signal?.aborted) {
+        const reason = currentReq.signal.reason;
+        if (reason instanceof Error) throw reason;
+        const abortErr = new Error(
+          typeof reason === 'string' ? reason : 'The operation was aborted',
+        );
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       const cached = this.cache.get(cacheKey);
       if (cached) return cached.data as T;
     }
 
-    // 2. Request Deduplication for in-flight requests
-    if (isGet) {
+    // 2. Request Deduplication for in-flight requests (bypassed when a caller
+    // passes an AbortSignal so each signal-bearing request cancels independently
+    // without cancelling or blocking unrelated callers).
+    if (canDedupe) {
       const inFlight = this.inFlightRequests.get(cacheKey);
       if (inFlight) return inFlight as Promise<T>;
     }
@@ -45,7 +57,7 @@ export class BaseClient {
       cacheKey,
     );
 
-    if (isGet) {
+    if (canDedupe) {
       this.inFlightRequests.set(cacheKey, requestPromise);
     }
 
@@ -53,7 +65,7 @@ export class BaseClient {
       const res = await requestPromise;
       return res;
     } finally {
-      if (isGet) {
+      if (canDedupe) {
         this.inFlightRequests.delete(cacheKey);
       }
     }

@@ -49,13 +49,13 @@ export class WebSocketClient {
     }
   }
 
-  private resolveWsImpl(): { Impl: any; isNodeWs: boolean } {
-    const globalWs = (globalThis as any).WebSocket;
-    if (globalWs) {
-      return { Impl: globalWs, isNodeWs: false };
-    }
+  private resolveNodeWs(): any | null {
     if (typeof require === 'function') {
-      return { Impl: require('ws'), isNodeWs: true };
+      try {
+        return require('ws');
+      } catch {
+        return null;
+      }
     }
     const modApi = (
       globalThis as {
@@ -65,12 +65,39 @@ export class WebSocketClient {
       }
     ).process?.getBuiltinModule?.('node:module');
     if (modApi?.createRequire) {
-      const anchor =
-        typeof __filename === 'string'
-          ? __filename
-          : `${process.cwd()}/package.json`;
-      const req = modApi.createRequire(anchor);
-      return { Impl: req('ws'), isNodeWs: true };
+      try {
+        const anchor =
+          typeof __filename === 'string'
+            ? __filename
+            : `${process.cwd()}/package.json`;
+        const req = modApi.createRequire(anchor);
+        return req('ws');
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  private resolveWsImpl(needsHeaders: boolean): {
+    Impl: any;
+    isNodeWs: boolean;
+  } {
+    // Standard WHATWG WebSocket (browsers and Node 22+) does not accept custom
+    // handshake headers. Prefer Node `ws` whenever custom headers are supplied.
+    if (needsHeaders) {
+      const nodeWs = this.resolveNodeWs();
+      if (nodeWs) {
+        return { Impl: nodeWs, isNodeWs: true };
+      }
+    }
+    const globalWs = (globalThis as any).WebSocket;
+    if (globalWs) {
+      return { Impl: globalWs, isNodeWs: false };
+    }
+    const nodeWs = this.resolveNodeWs();
+    if (nodeWs) {
+      return { Impl: nodeWs, isNodeWs: true };
     }
     throw new Error(
       'No WebSocket implementation available in this environment.',
@@ -81,9 +108,10 @@ export class WebSocketClient {
     if (!this.active) return;
 
     try {
-      const { Impl: WSImpl, isNodeWs } = this.resolveWsImpl();
-      const hasHeaders =
-        this.options.headers && Object.keys(this.options.headers).length > 0;
+      const hasHeaders = Boolean(
+        this.options.headers && Object.keys(this.options.headers).length > 0,
+      );
+      const { Impl: WSImpl, isNodeWs } = this.resolveWsImpl(hasHeaders);
       this.ws =
         isNodeWs && hasHeaders
           ? new WSImpl(this.url, { headers: this.options.headers })

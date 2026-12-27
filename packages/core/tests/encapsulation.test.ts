@@ -374,4 +374,38 @@ describe('Axiomify.register() — plugin encapsulation & scoped DI', () => {
     app.build();
     expect(() => leakedProvide('late', 1)).toThrow(/sealed/i);
   });
+
+  it('invokes scoped onError on prefix-less plugin routes even when no other lifecycle hooks are registered (fast-path guard)', async () => {
+    const app = new Axiomify();
+    const caught: string[] = [];
+
+    app.register((scope) => {
+      scope.addHook('onError', (err: any, _req, res) => {
+        caught.push(err?.message ?? 'unknown');
+        res.status(418).send(null, 'handled-by-scoped-onError');
+      });
+      scope.route({
+        method: 'GET',
+        path: '/only-onerror-boom',
+        handler: () => {
+          throw new Error('fast-path-boom');
+        },
+      });
+    });
+
+    const { getCompiledState } = await import('../src/compiled');
+    const route = app.registeredRoutes[0];
+    const compiled = getCompiledState(route);
+    const res = makeRes();
+    await (app as any).dispatcher.handleMatchedRouteFast(
+      makeReq({ path: '/only-onerror-boom', url: '/only-onerror-boom' }),
+      res,
+      route,
+      {},
+      compiled,
+    );
+
+    expect(caught).toEqual(['fast-path-boom']);
+    expect(res.statusCode).toBe(418);
+  });
 });

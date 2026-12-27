@@ -58,10 +58,12 @@ export interface GraphQLSubscriptionsOptions<
 
 interface ActiveSubscriptionState {
   initialized: boolean;
+  closed: boolean;
   connectionParams?: Record<string, unknown>;
   connectionContext?: Record<string, unknown>;
   req: AxiomifyRequest;
   subscriptions: Map<string, AsyncIterator<unknown>>;
+  pendingSubscriptions: Set<string>;
 }
 
 function formatSubErrors(errors: ReadonlyArray<GraphQLError>) {
@@ -117,6 +119,7 @@ export function registerGraphQLSubscriptions<
     state: ActiveSubscriptionState,
     id: string,
   ) => {
+    state.pendingSubscriptions.delete(id);
     const iter = state.subscriptions.get(id);
     if (iter) {
       state.subscriptions.delete(id);
@@ -132,13 +135,15 @@ export function registerGraphQLSubscriptions<
     open: (client, req) => {
       clientStates.set(client, {
         initialized: false,
+        closed: false,
         req,
         subscriptions: new Map(),
+        pendingSubscriptions: new Set(),
       });
     },
     message: async (client, raw) => {
       const state = clientStates.get(client);
-      if (!state) return;
+      if (!state || state.closed) return;
 
       let msg: Record<string, unknown>;
       try {
@@ -245,7 +250,7 @@ export function registerGraphQLSubscriptions<
         return;
       }
 
-      if (state.subscriptions.has(id)) {
+      if (state.subscriptions.has(id) || state.pendingSubscriptions.has(id)) {
         client.send({
           id,
           type: 'error',
@@ -254,7 +259,10 @@ export function registerGraphQLSubscriptions<
         return;
       }
 
-      if (state.subscriptions.size >= maxSubs) {
+      if (
+        state.subscriptions.size + state.pendingSubscriptions.size >=
+        maxSubs
+      ) {
         client.send({
           id,
           type: 'error',
@@ -332,27 +340,49 @@ export function registerGraphQLSubscriptions<
         return;
       }
 
-      let ctxValue: Record<string, unknown> = {
-        ...(state.connectionContext ?? {}),
-      };
-      if (options.context) {
-        const extra = await options.context(state.req, state.connectionParams);
-        ctxValue = { ...ctxValue, ...(extra as Record<string, unknown>) };
-      }
-      if (loadersFactory) {
-        const loaders = await loadersFactory(ctxValue as TContext, state.req);
-        ctxValue = { ...ctxValue, loaders };
-      }
-
       const opAst = getOperationAST(document, payload.operationName);
       if (opAst?.operation === 'subscription') {
-        const subResult = await subscribe({
-          schema,
-          document,
-          contextValue: ctxValue,
-          operationName: payload.operationName,
-          variableValues: payload.variables,
-        });
+        state.pendingSubscriptions.add(id);
+        let subResult: unknown;
+        try {
+          let ctxValue: Record<string, unknown> = {
+            ...(state.connectionContext ?? {}),
+          };
+          if (options.context) {
+            const extra = await options.context(
+              state.req,
+              state.connectionParams,
+            );
+            ctxValue = { ...ctxValue, ...(extra as Record<string, unknown>) };
+          }
+          if (loadersFactory) {
+            const loaders = await loadersFactory(
+              ctxValue as TContext,
+              state.req,
+            );
+            ctxValue = { ...ctxValue, loaders };
+          }
+
+          if (state.closed || !state.pendingSubscriptions.has(id)) {
+            return;
+          }
+
+          subResult = await subscribe({
+            schema,
+            document,
+            contextValue: ctxValue,
+            operationName: payload.operationName,
+            variableValues: payload.variables,
+          });
+        } finally {
+          // Checked right below before deleting when still active; ensure cleanup on throw.
+          if (subResult === undefined) {
+            state.pendingSubscriptions.delete(id);
+          }
+        }
+
+        const stillActive =
+          !state.closed && state.pendingSubscriptions.delete(id);
 
         if (
           subResult &&
@@ -362,31 +392,45 @@ export function registerGraphQLSubscriptions<
           const iterator = (subResult as AsyncIterable<unknown>)[
             Symbol.asyncIterator
           ]();
+          if (!stillActive) {
+            if (typeof iterator.return === 'function') {
+              await iterator.return().catch(() => {});
+            }
+            return;
+          }
           state.subscriptions.set(id, iterator);
 
           // Pump asynchronously so subsequent client frames (`complete`, `ping`)
           // are handled concurrently without blocking.
           void (async () => {
             try {
-              while (state.subscriptions.get(id) === iterator) {
+              while (!state.closed && state.subscriptions.get(id) === iterator) {
                 const { value, done } = await iterator.next();
-                if (done || state.subscriptions.get(id) !== iterator) break;
+                if (
+                  done ||
+                  state.closed ||
+                  state.subscriptions.get(id) !== iterator
+                ) {
+                  break;
+                }
                 client.send({ id, type: 'next', payload: value });
               }
-              if (state.subscriptions.get(id) === iterator) {
+              if (!state.closed && state.subscriptions.get(id) === iterator) {
                 state.subscriptions.delete(id);
                 client.send({ id, type: 'complete' });
               }
             } catch (err) {
               state.subscriptions.delete(id);
-              client.send({
-                id,
-                type: 'error',
-                payload: [{ message: (err as Error).message }],
-              });
+              if (!state.closed) {
+                client.send({
+                  id,
+                  type: 'error',
+                  payload: [{ message: (err as Error).message }],
+                });
+              }
             }
           })();
-        } else {
+        } else if (stillActive) {
           const execRes = subResult as { errors?: ReadonlyArray<GraphQLError> };
           client.send({
             id,
@@ -397,6 +441,22 @@ export function registerGraphQLSubscriptions<
           });
         }
       } else {
+        let ctxValue: Record<string, unknown> = {
+          ...(state.connectionContext ?? {}),
+        };
+        if (options.context) {
+          const extra = await options.context(
+            state.req,
+            state.connectionParams,
+          );
+          ctxValue = { ...ctxValue, ...(extra as Record<string, unknown>) };
+        }
+        if (loadersFactory) {
+          const loaders = await loadersFactory(ctxValue as TContext, state.req);
+          ctxValue = { ...ctxValue, loaders };
+        }
+        if (state.closed) return;
+
         const execResult = await execute({
           schema,
           document,
@@ -404,13 +464,17 @@ export function registerGraphQLSubscriptions<
           operationName: payload.operationName,
           variableValues: payload.variables,
         });
-        client.send({ id, type: 'next', payload: execResult });
-        client.send({ id, type: 'complete' });
+        if (!state.closed) {
+          client.send({ id, type: 'next', payload: execResult });
+          client.send({ id, type: 'complete' });
+        }
       }
     },
     close: (client) => {
       const state = clientStates.get(client);
       if (!state) return;
+      state.closed = true;
+      state.pendingSubscriptions.clear();
       for (const [id] of state.subscriptions) {
         void cancelSubscription(state, id);
       }

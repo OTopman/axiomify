@@ -524,4 +524,69 @@ describe('@axiomify/graphql — DataLoaders, APQ, Batching & WS Subscriptions', 
     expect(ws.closed).toBe(true);
     expect(disconnected).toBe(true);
   });
+
+  it('cancels subscription iterator immediately if client disconnects while async subscribe() is pending', async () => {
+    let resolveSub!: (iter: AsyncIterable<unknown>) => void;
+    let iteratorReturned = false;
+    let nextCalled = false;
+
+    const schema = new GraphQLSchema({
+      query: new GraphQLObjectType({
+        name: 'Query',
+        fields: { ok: { type: GraphQLString, resolve: () => 'ok' } },
+      }),
+      subscription: new GraphQLObjectType({
+        name: 'Subscription',
+        fields: {
+          slow: {
+            type: GraphQLInt,
+            subscribe: () =>
+              new Promise<AsyncIterable<unknown>>((resolve) => {
+                resolveSub = resolve;
+              }),
+          },
+        },
+      }),
+    });
+
+    const app = new Axiomify();
+    useGraphQL(app, { schema, subscriptions: true });
+
+    const client = createTestClient(app);
+    const ws = await client.ws('/graphql');
+    await ws.send({ type: 'connection_init' });
+    expect(await ws.nextMessage()).toEqual({ type: 'connection_ack' });
+
+    // Trigger subscribe (subscribe() stays pending)
+    const subSend = ws.send({
+      id: 'pending-1',
+      type: 'subscribe',
+      payload: { query: 'subscription { slow }' },
+    });
+    await new Promise((r) => setImmediate(r));
+
+    // Client disconnects BEFORE subscribe() resolves
+    ws.close();
+
+    // Now resolve subscribe() with an async iterable
+    resolveSub({
+      [Symbol.asyncIterator]() {
+        return {
+          async next() {
+            nextCalled = true;
+            return { done: false, value: { slow: 1 } };
+          },
+          async return() {
+            iteratorReturned = true;
+            return { done: true, value: undefined };
+          },
+        };
+      },
+    });
+    await subSend;
+    await new Promise((r) => setImmediate(r));
+
+    expect(iteratorReturned).toBe(true);
+    expect(nextCalled).toBe(false);
+  });
 });

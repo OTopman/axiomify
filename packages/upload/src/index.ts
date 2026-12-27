@@ -339,9 +339,17 @@ export function useUpload(app: Axiomify, options: UseUploadOptions = {}): void {
         storage: UploadStorage;
         ref: StoredFileRef;
       }> = [];
+      const fileWrites: Promise<void>[] = [];
+      let cleanedUp = false;
 
       if (!mutableReq.cleanup) {
         mutableReq.cleanup = async () => {
+          cleanedUp = true;
+          // Wait for any in-flight storage.put() tasks to settle before
+          // draining so late-resolving uploads are never orphaned.
+          if (fileWrites.length > 0) {
+            await Promise.allSettled([...fileWrites]);
+          }
           const tasks: Promise<unknown>[] = [];
           if (storedEntries.length > 0) {
             const entries = storedEntries.splice(0);
@@ -409,7 +417,6 @@ export function useUpload(app: Axiomify, options: UseUploadOptions = {}): void {
             fieldSize: 64 * 1024,
           },
         });
-        const fileWrites: Promise<void>[] = [];
 
         busboy.on('file', (fieldname, file, info) => {
           const writeTask = (async () => {
@@ -517,6 +524,16 @@ export function useUpload(app: Axiomify, options: UseUploadOptions = {}): void {
                 maxSize: config.maxSize,
                 autoSaveTo: config.autoSaveTo,
               });
+
+              // If cleanup already ran (e.g. another field/limit rejected or
+              // client aborted while put() was in flight), delete immediately
+              // so this upload is never left behind.
+              if (cleanedUp) {
+                const staleRef = storedRef;
+                storedRef = null;
+                await activeStorage.delete(staleRef).catch(() => {});
+                return;
+              }
 
               const entry = { storage: activeStorage, ref: storedRef };
               storedEntries.push(entry);
