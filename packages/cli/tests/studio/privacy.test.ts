@@ -178,4 +178,18 @@ describe('Studio recorder privacy', () => {
       expect(invalid.result.status).toBe(400);
     }
   });
+
+  it('preserves DAG sibling references while catching cycles and redacts nested strings and snake_case/camelCase keys', () => {
+    const shared = { note: 'access_token=abc123' };
+    const dag = { first: shared, second: shared, authToken: 'secret-val' };
+    expect(redactForStudio(dag)).toEqual({
+      first: { note: 'access_token=••••••••' },
+      second: { note: 'access_token=••••••••' },
+      authToken: '••••••••',
+    });
+
+    const cyc: Record<string, unknown> = { ok: 'hello' };
+    cyc.self = cyc;
+    expect(redactForStudio(cyc)).toEqual({ ok: 'hello', self: '[Circular]' });
+  });
 });

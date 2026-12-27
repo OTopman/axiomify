@@ -2,9 +2,14 @@
  * Dart Type Emitter.
  * Emits Dart classes with Freezed and JsonSerializable support.
  */
-import type { IRSchema, IRType, IRTypeRef } from '../../../ir/types';
 import { TypeGraph } from '../../../ir/type-graph';
+import type { IRSchema, IRType, IRTypeRef } from '../../../ir/types';
 import { Emitter } from '../../emitter';
+import {
+  assertSafeIdentifier,
+  escapeDartString,
+  toSafeCamelIdent,
+} from '../../sanitize';
 
 export class DartTypeEmitter {
   constructor(
@@ -38,46 +43,44 @@ export class DartTypeEmitter {
   }
 
   private emitType(emitter: Emitter, type: IRType): void {
+    const typeId = assertSafeIdentifier(type.id, 'type', 'general');
     if (type.description) this.emitDoc(emitter, type.description);
 
     switch (type.kind) {
       case 'object':
         emitter.line(`@freezed`);
-        emitter.block(`class ${type.id} with _\$${type.id} {`, `}`, () => {
-          emitter.block(
-            `const factory ${type.id}({`,
-            `}) = _${type.id};`,
-            () => {
-              for (const field of type.fields) {
-                if (field.description) this.emitDoc(emitter, field.description);
+        emitter.block(`class ${typeId} with _\$${typeId} {`, `}`, () => {
+          emitter.block(`const factory ${typeId}({`, `}) = _${typeId};`, () => {
+            for (const field of type.fields) {
+              if (field.description) this.emitDoc(emitter, field.description);
 
-                const dartType = this.renderTypeRef(field.type);
-                const opt = field.required ? '' : '?';
-                const req = field.required ? 'required ' : '';
+              const dartType = this.renderTypeRef(field.type);
+              const opt = field.required ? '' : '?';
+              const req = field.required ? 'required ' : '';
+              const camel = this.toCamelCase(field.name);
 
-                // Handle field name mapping
-                if (field.name !== this.toCamelCase(field.name)) {
-                  emitter.line(`@JsonKey(name: '${field.name}')`);
-                }
+              // Handle field name mapping
+              if (field.name !== camel) {
                 emitter.line(
-                  `${req}${dartType}${opt} ${this.toCamelCase(field.name)},`,
+                  `@JsonKey(name: '${escapeDartString(field.name)}')`,
                 );
               }
-            },
-          );
+              emitter.line(`${req}${dartType}${opt} ${camel},`);
+            }
+          });
 
           emitter.line();
           emitter.line(
-            `factory ${type.id}.fromJson(Map<String, dynamic> json) => _\$${type.id}FromJson(json);`,
+            `factory ${typeId}.fromJson(Map<String, dynamic> json) => _\$${typeId}FromJson(json);`,
           );
         });
         break;
 
       case 'enum':
-        emitter.block(`enum ${type.id} {`, `}`, () => {
+        emitter.block(`enum ${typeId} {`, `}`, () => {
           for (const v of type.values) {
             emitter.line(
-              `@JsonValue(${typeof v.value === 'string' ? `'${v.value}'` : v.value})`,
+              `@JsonValue(${typeof v.value === 'string' ? `'${escapeDartString(v.value)}'` : Number(v.value)})`,
             );
             emitter.line(`${this.toCamelCase(v.name)},`);
           }
@@ -87,57 +90,61 @@ export class DartTypeEmitter {
       case 'union':
         // Dart representation of a union: we can emit a freezed sealed union
         emitter.line(`@freezed`);
-        emitter.block(`class ${type.id} with _\$${type.id} {`, `}`, () => {
+        emitter.block(`class ${typeId} with _\$${typeId} {`, `}`, () => {
           // If a discriminator exists, we can generate constructors for each member
           for (let i = 0; i < type.members.length; i++) {
             const member = type.members[i];
-            const name = member.ref ? member.ref : `Value${i}`;
+            const name = member.ref
+              ? assertSafeIdentifier(member.ref, 'type ref', 'general')
+              : `Value${i}`;
             const memberType = this.renderTypeRef(member);
             emitter.line(
-              `const factory ${type.id}.${this.toCamelCase(name)}(${memberType} value) = _${type.id}${name};`,
+              `const factory ${typeId}.${this.toCamelCase(name)}(${memberType} value) = _${typeId}${name};`,
             );
           }
           emitter.line();
           emitter.line(
-            `factory ${type.id}.fromJson(Map<String, dynamic> json) => _\$${type.id}FromJson(json);`,
+            `factory ${typeId}.fromJson(Map<String, dynamic> json) => _\$${typeId}FromJson(json);`,
           );
         });
         break;
 
       case 'intersection':
         // Represent intersection as a general class or Map
-        emitter.line(`typedef ${type.id} = Map<String, dynamic>;`);
+        emitter.line(`typedef ${typeId} = Map<String, dynamic>;`);
         break;
 
       case 'array':
         emitter.line(
-          `typedef ${type.id} = List<${this.renderTypeRef(type.items)}>;`,
+          `typedef ${typeId} = List<${this.renderTypeRef(type.items)}>;`,
         );
         break;
 
       case 'scalar':
-        emitter.line(`typedef ${type.id} = ${this.renderScalar(type.scalar)};`);
+        emitter.line(`typedef ${typeId} = ${this.renderScalar(type.scalar)};`);
         break;
 
       case 'map':
         emitter.line(
-          `typedef ${type.id} = Map<String, ${this.renderTypeRef(type.valueType)}>;`,
+          `typedef ${typeId} = Map<String, ${this.renderTypeRef(type.valueType)}>;`,
         );
         break;
 
       case 'tuple':
-        emitter.line(`typedef ${type.id} = List<dynamic>; // Tuple`);
+        emitter.line(`typedef ${typeId} = List<dynamic>; // Tuple`);
         break;
 
       case 'literal':
-        emitter.line(`typedef ${type.id} = dynamic; // Literal: ${type.value}`);
+        emitter.line(
+          `typedef ${typeId} = dynamic; // Literal: ${String(type.value).replace(/[\r\n]/g, ' ')}`,
+        );
         break;
     }
   }
 
   private renderTypeRef(ref: IRTypeRef): string {
     let t = 'dynamic';
-    if (ref.ref) t = ref.ref;
+    if (ref.ref) t = assertSafeIdentifier(ref.ref, 'type ref', 'general');
     else if (ref.inline) {
       if (ref.inline.kind === 'scalar')
         t = this.renderScalar(ref.inline.scalar);
@@ -173,12 +180,11 @@ export class DartTypeEmitter {
   }
 
   private toCamelCase(str: string): string {
-    return str
-      .replace(/_([a-z])/g, (_, c) => c.toUpperCase())
-      .replace(/^[A-Z]/, (c) => c.toLowerCase());
+    return toSafeCamelIdent(str);
   }
 
   private emitDoc(emitter: Emitter, text: string): void {
-    for (const l of text.split('\n')) emitter.line(`/// ${l}`);
+    for (const l of text.replace(/\r/g, '').split('\n'))
+      emitter.line(`/// ${l}`);
   }
 }

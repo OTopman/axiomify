@@ -1,5 +1,5 @@
-import { defineConfig } from 'vitest/config';
 import path from 'path';
+import { defineConfig } from 'vitest/config';
 
 const extendedCoverage = process.env.AXIOMIFY_EXTENDED_COVERAGE === '1';
 
@@ -40,7 +40,7 @@ const packages = [
 const alias = Object.fromEntries(
   packages.map((pkg) => [
     `@axiomify/${pkg}`,
-    path.resolve(__dirname, `packages/${pkg}/src/index.ts`),
+    path.resolve(import.meta.dirname, `packages/${pkg}/src/index.ts`),
   ]),
 );
 

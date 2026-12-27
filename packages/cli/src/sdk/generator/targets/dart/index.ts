@@ -1,8 +1,9 @@
-import { Generator, type GeneratedFile } from '../../generator';
 import { TypeGraph } from '../../../ir/type-graph';
-import { DartTypeEmitter } from './type-emitter';
-import { DartClientEmitter } from './client-emitter';
+import { Generator, type GeneratedFile } from '../../generator';
 import { GeneratorRegistry } from '../../registry';
+import { escapeDoubleQuoted } from '../../sanitize';
+import { DartClientEmitter } from './client-emitter';
+import { DartTypeEmitter } from './type-emitter';
 
 export class DartGenerator extends Generator {
   async generate(): Promise<GeneratedFile[]> {
@@ -16,8 +17,8 @@ export class DartGenerator extends Generator {
 
     this.addFile(
       'pubspec.yaml',
-      `name: ${this.options.packageName}
-version: ${this.options.version || '1.0.0'}
+      `name: "${escapeDoubleQuoted(this.options.packageName)}"
+version: "${escapeDoubleQuoted(this.options.version || '1.0.0')}"
 environment:
   sdk: '>=3.0.0 <4.0.0'
 

@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
 import { Axiomify } from '@axiomify/core';
+import { describe, expect, it, vi } from 'vitest';
 import { useHelmet } from '../src/index';
 
 describe('Helmet Plugin', () => {
@@ -189,5 +189,154 @@ describe('useHelmet — HSTS object config and removePoweredBy:false', () => {
       res.removeHeader as ReturnType<typeof vi.fn>
     ).mock.calls.map((c: any[]) => c[0]);
     expect(removedHeaders).not.toContain('X-Powered-By');
+  });
+
+  it('strips Server and X-Powered-By headers set after onRequest before commit', async () => {
+    const app = new Axiomify();
+    useHelmet(app);
+    const headers: Record<string, string> = {};
+    const res: any = {
+      status: vi.fn().mockReturnThis(),
+      header: vi.fn((k: string, v: string) => {
+        headers[k.toLowerCase()] = v;
+        return res;
+      }),
+      getHeader: vi.fn((k: string) => headers[k.toLowerCase()]),
+      removeHeader: vi.fn((k: string) => {
+        delete headers[k.toLowerCase()];
+        return res;
+      }),
+      send: vi.fn(),
+      sendRaw: vi.fn(),
+      stream: vi.fn(),
+      sseInit: vi.fn(),
+      headersSent: false,
+      statusCode: 200,
+      raw: {},
+      capabilities: { sse: false, streaming: false },
+    };
+    const req: any = {
+      id: 'r',
+      method: 'GET',
+      url: '/',
+      path: '/',
+      ip: '127.0.0.1',
+      headers: {},
+      query: {},
+      params: {},
+      state: {},
+      raw: {},
+      stream: null,
+    };
+
+    for (const h of (app as any).hooks.hooks.onRequest) await h(req, res);
+    // Simulate a route handler adding Server / X-Powered-By after onRequest.
+    res.header('Server', 'CustomBackend');
+    res.header('X-Powered-By', 'Express');
+    res.send({ ok: true });
+
+    expect(headers['server']).toBeUndefined();
+    expect(headers['x-powered-by']).toBeUndefined();
+  });
+
+  it('supports structured CSP with per-request cryptographic nonces and reportOnly', async () => {
+    const app = new Axiomify();
+    useHelmet(app, {
+      contentSecurityPolicy: {
+        directives: {
+          'default-src': ["'self'"],
+          'script-src': ["'self'"],
+          'upgrade-insecure-requests': true,
+        },
+        reportOnly: true,
+        useNonce: true,
+        nonceDirectives: ['script-src', 'style-src'],
+      },
+      permissionsPolicy: {
+        camera: [],
+        geolocation: ['self', 'https://maps.example.com'],
+        fullscreen: true,
+        payment: false,
+      },
+      reportingEndpoints: {
+        'csp-endpoint': 'https://reports.example.com/csp',
+      },
+    });
+
+    const runOnce = async () => {
+      const headers: Record<string, string> = {};
+      const req: any = {
+        id: 'r',
+        method: 'GET',
+        url: '/',
+        path: '/',
+        ip: '127.0.0.1',
+        headers: {},
+        query: {},
+        params: {},
+        state: {},
+        raw: {},
+        stream: null,
+      };
+      const res: any = {
+        status: vi.fn().mockReturnThis(),
+        header: vi.fn((k: string, v: string) => {
+          headers[k] = v;
+          return res;
+        }),
+        getHeader: vi.fn((k: string) => headers[k]),
+        removeHeader: vi.fn().mockReturnThis(),
+        send: vi.fn(),
+        sendRaw: vi.fn(),
+        stream: vi.fn(),
+        sseInit: vi.fn(),
+        headersSent: false,
+        statusCode: 200,
+        raw: {},
+        capabilities: { sse: false, streaming: false },
+      };
+      for (const h of (app as any).hooks.hooks.onRequest) await h(req, res);
+      return { req, headers };
+    };
+
+    const r1 = await runOnce();
+    const r2 = await runOnce();
+
+    expect(r1.req.state.cspNonce).toMatch(/^[A-Za-z0-9+/]+=*$/);
+    expect(r1.req.state.cspNonce).not.toBe(r2.req.state.cspNonce);
+    expect(r1.headers['Content-Security-Policy']).toBeUndefined();
+    expect(r1.headers['Content-Security-Policy-Report-Only']).toContain(
+      `script-src 'self' 'nonce-${r1.req.state.cspNonce}'`,
+    );
+    expect(r1.headers['Content-Security-Policy-Report-Only']).toContain(
+      `style-src 'nonce-${r1.req.state.cspNonce}'`,
+    );
+    expect(r1.headers['Content-Security-Policy-Report-Only']).toContain(
+      'upgrade-insecure-requests',
+    );
+    expect(r1.headers['Permissions-Policy']).toBe(
+      'camera=(), geolocation=(self "https://maps.example.com"), fullscreen=*, payment=()',
+    );
+    expect(r1.headers['Reporting-Endpoints']).toBe(
+      'csp-endpoint="https://reports.example.com/csp"',
+    );
+  });
+
+  it('rejects CR/LF or quotes in reportingEndpoints at startup', () => {
+    const app = new Axiomify();
+    expect(() =>
+      useHelmet(app, {
+        reportingEndpoints: {
+          bad: 'https://example.com\r\nX-Evil: 1',
+        },
+      }),
+    ).toThrow(/CR\/LF\/NUL/);
+    expect(() =>
+      useHelmet(app, {
+        reportingEndpoints: {
+          bad: 'https://example.com/"evil',
+        },
+      }),
+    ).toThrow(/quotes/);
   });
 });

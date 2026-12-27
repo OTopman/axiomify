@@ -23,6 +23,13 @@ export interface StaticOptions {
    * Serve `index.html` when a directory path is requested. Default: true.
    */
   serveIndex?: boolean;
+  /**
+   * Negotiate pre-compressed sibling files (`.br` and `.gz`) on non-Range GET
+   * requests according to `Accept-Encoding` (preferring Brotli over gzip).
+   * Preserves root symlink containment and original `Content-Type`.
+   * @default false
+   */
+  precompressed?: boolean | { br?: boolean; gzip?: boolean };
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -113,13 +120,19 @@ function parseRange(
   // suffix-length form: bytes=-N (final N bytes)
   if (startStr === '') {
     const suffix = Number(endStr);
+    if (!Number.isSafeInteger(suffix) || suffix < 0) return 'unsatisfiable';
     if (suffix === 0 || size === 0) return 'unsatisfiable';
     return { start: Math.max(0, size - suffix), end: size - 1 };
   }
 
   const start = Number(startStr);
-  if (start >= size) return 'unsatisfiable';
-  const end = endStr === '' ? size - 1 : Math.min(Number(endStr), size - 1);
+  if (!Number.isSafeInteger(start) || start >= size) return 'unsatisfiable';
+  let end = size - 1;
+  if (endStr !== '') {
+    const parsedEnd = Number(endStr);
+    if (!Number.isSafeInteger(parsedEnd)) return 'unsatisfiable';
+    end = Math.min(parsedEnd, size - 1);
+  }
   // last-byte-pos < first-byte-pos is invalid — ignore the header (RFC 9110 §14.1.1).
   if (end < start) return null;
   return { start, end };
@@ -151,6 +164,83 @@ function realpathSafe(target: string): Promise<string> {
   return Promise.resolve(path.resolve(target));
 }
 
+function acceptsEncoding(
+  acceptEncodingHeader: string | string[] | undefined,
+  encoding: 'br' | 'gzip',
+): boolean {
+  if (!acceptEncodingHeader) return false;
+  const raw = Array.isArray(acceptEncodingHeader)
+    ? acceptEncodingHeader.join(',')
+    : acceptEncodingHeader;
+  const parts = raw.split(',');
+  for (let i = 0; i < parts.length; i++) {
+    const seg = parts[i].trim().toLowerCase();
+    if (!seg) continue;
+    const [token, ...params] = seg.split(';').map((s) => s.trim());
+    if (token !== encoding) continue;
+    let q = 1;
+    for (const param of params) {
+      if (param.startsWith('q=')) {
+        const parsed = Number(param.slice(2));
+        if (Number.isFinite(parsed)) q = parsed;
+      }
+    }
+    return q > 0;
+  }
+  return false;
+}
+
+interface PrecompressedMatch {
+  path: string;
+  stat: fs.Stats;
+  encoding: 'br' | 'gzip';
+  etagSuffix: '-br' | '-gz';
+}
+
+async function resolvePrecompressed(
+  filePath: string,
+  rootReal: string,
+  acceptEncodingHeader: string | string[] | undefined,
+  brEnabled: boolean,
+  gzipEnabled: boolean,
+): Promise<PrecompressedMatch | null> {
+  if (filePath.endsWith('.br') || filePath.endsWith('.gz')) return null;
+
+  const candidates: Array<{
+    ext: '.br' | '.gz';
+    encoding: 'br' | 'gzip';
+    etagSuffix: '-br' | '-gz';
+  }> = [];
+  if (brEnabled && acceptsEncoding(acceptEncodingHeader, 'br')) {
+    candidates.push({ ext: '.br', encoding: 'br', etagSuffix: '-br' });
+  }
+  if (gzipEnabled && acceptsEncoding(acceptEncodingHeader, 'gzip')) {
+    candidates.push({ ext: '.gz', encoding: 'gzip', etagSuffix: '-gz' });
+  }
+
+  for (const cand of candidates) {
+    const candidatePath = `${filePath}${cand.ext}`;
+    try {
+      const candReal = await realpathSafe(candidatePath);
+      if (candReal !== rootReal && !candReal.startsWith(rootReal + path.sep)) {
+        continue;
+      }
+      const candStat = await fs.promises.stat(candReal);
+      if (candStat.isFile()) {
+        return {
+          path: candReal,
+          stat: candStat,
+          encoding: cand.encoding,
+          etagSuffix: cand.etagSuffix,
+        };
+      }
+    } catch {
+      // Pre-compressed sibling missing or unreadable — try next encoding.
+    }
+  }
+  return null;
+}
+
 export function serveStatic(app: Axiomify, options: StaticOptions): void {
   const prefix = options.prefix.startsWith('/')
     ? options.prefix
@@ -164,6 +254,15 @@ export function serveStatic(app: Axiomify, options: StaticOptions): void {
     : DEFAULT_FORCE_DOWNLOAD;
   const cacheControl = options.cacheControl ?? 'public, max-age=86400';
   const serveIndex = options.serveIndex !== false;
+  const precompressedBr =
+    options.precompressed === true ||
+    (typeof options.precompressed === 'object' &&
+      options.precompressed.br !== false);
+  const precompressedGzip =
+    options.precompressed === true ||
+    (typeof options.precompressed === 'object' &&
+      options.precompressed.gzip !== false);
+  const precompressedEnabled = precompressedBr || precompressedGzip;
 
   app.route({
     method: 'GET',
@@ -207,11 +306,25 @@ export function serveStatic(app: Axiomify, options: StaticOptions): void {
         // Directory: try serving index.html when serveIndex is enabled
         if (stat.isDirectory()) {
           if (!serveIndex) return res.status(403).send(null, 'Forbidden');
-          const indexPath = path.join(realPath, 'index.html');
+          const indexCandidate = path.join(realPath, 'index.html');
           try {
-            const idxStat = await fs.promises.stat(indexPath);
+            const indexReal = await realpathSafe(indexCandidate);
+            if (
+              indexReal !== rootReal &&
+              !indexReal.startsWith(rootReal + path.sep)
+            ) {
+              return res.status(403).send(null, 'Forbidden');
+            }
+            const idxStat = await fs.promises.stat(indexReal);
             if (!idxStat.isFile())
               return res.status(404).send(null, 'File not found');
+            const idxIno = idxStat.ino ?? 0;
+            const idxEtag = `W/"${idxIno.toString(16)}-${idxStat.size.toString(16)}-${idxStat.mtime.getTime().toString(16)}"`;
+            res.header('Last-Modified', idxStat.mtime.toUTCString());
+            res.header('ETag', idxEtag);
+            if (req.headers['if-none-match'] === idxEtag) {
+              return res.status(304).sendRaw('');
+            }
             res.header('Cache-Control', cacheControl);
             res.header('Content-Length', String(idxStat.size));
             res.header('X-Content-Type-Options', 'nosniff');
@@ -222,7 +335,7 @@ export function serveStatic(app: Axiomify, options: StaticOptions): void {
               );
             }
             res.stream(
-              fs.createReadStream(indexPath),
+              fs.createReadStream(indexReal),
               'text/html; charset=utf-8',
             );
           } catch {
@@ -237,10 +350,40 @@ export function serveStatic(app: Axiomify, options: StaticOptions): void {
 
         // Range requests are supported for real files only (RFC 9110 §14).
         res.header('Accept-Ranges', 'bytes');
-        res.header('Last-Modified', stat.mtime.toUTCString());
 
-        const ino = stat.ino ?? 0;
-        const etag = `W/"${ino.toString(16)}-${stat.size.toString(16)}-${stat.mtime.getTime().toString(16)}"`;
+        const rangeHeader = req.headers['range'];
+        const hasRangeHeader =
+          typeof rangeHeader === 'string' && rangeHeader.length > 0;
+
+        // Negotiate pre-compressed sibling on non-Range GET requests.
+        let servedPath = realPath;
+        let servedStat = stat;
+        let contentEncoding: 'br' | 'gzip' | null = null;
+        let etagSuffix = '';
+
+        if (precompressedEnabled) {
+          res.header('Vary', 'Accept-Encoding');
+          if (!hasRangeHeader) {
+            const match = await resolvePrecompressed(
+              realPath,
+              rootReal,
+              req.headers['accept-encoding'],
+              precompressedBr,
+              precompressedGzip,
+            );
+            if (match) {
+              servedPath = match.path;
+              servedStat = match.stat;
+              contentEncoding = match.encoding;
+              etagSuffix = match.etagSuffix;
+            }
+          }
+        }
+
+        res.header('Last-Modified', servedStat.mtime.toUTCString());
+
+        const ino = servedStat.ino ?? 0;
+        const etag = `W/"${ino.toString(16)}-${servedStat.size.toString(16)}-${servedStat.mtime.getTime().toString(16)}${etagSuffix}"`;
         res.header('ETag', etag);
 
         // If-None-Match takes precedence over Range (RFC 9110 §13.2.2).
@@ -250,19 +393,18 @@ export function serveStatic(app: Axiomify, options: StaticOptions): void {
 
         // ── Range negotiation ───────────────────────────────────────────────
         let range: ByteRange | null = null;
-        const rangeHeader = req.headers['range'];
-        if (typeof rangeHeader === 'string' && rangeHeader) {
+        if (hasRangeHeader) {
           // If-Range: honor Range only while the validator still matches;
           // a stale validator downgrades to the full 200 representation.
           const ifRange = req.headers['if-range'];
           const applicable =
             typeof ifRange === 'string' && ifRange
-              ? ifRangeMatches(ifRange, etag, stat.mtime)
+              ? ifRangeMatches(ifRange, etag, servedStat.mtime)
               : true;
           if (applicable) {
-            const parsed = parseRange(rangeHeader, stat.size);
+            const parsed = parseRange(rangeHeader, servedStat.size);
             if (parsed === 'unsatisfiable') {
-              res.header('Content-Range', `bytes */${stat.size}`);
+              res.header('Content-Range', `bytes */${servedStat.size}`);
               return res.status(416).send(null, 'Range Not Satisfiable');
             }
             range = parsed;
@@ -273,15 +415,18 @@ export function serveStatic(app: Axiomify, options: StaticOptions): void {
         const contentType = MIME_TYPES[ext] || 'application/octet-stream';
 
         res.header('Cache-Control', cacheControl);
+        if (contentEncoding) {
+          res.header('Content-Encoding', contentEncoding);
+        }
         if (range) {
           res.status(206);
           res.header(
             'Content-Range',
-            `bytes ${range.start}-${range.end}/${stat.size}`,
+            `bytes ${range.start}-${range.end}/${servedStat.size}`,
           );
           res.header('Content-Length', String(range.end - range.start + 1));
         } else {
-          res.header('Content-Length', String(stat.size));
+          res.header('Content-Length', String(servedStat.size));
         }
         res.header('X-Content-Type-Options', 'nosniff');
 
@@ -298,14 +443,18 @@ export function serveStatic(app: Axiomify, options: StaticOptions): void {
         }
 
         const stream = range
-          ? fs.createReadStream(realPath, {
+          ? fs.createReadStream(servedPath, {
               start: range.start,
               end: range.end,
             })
-          : fs.createReadStream(realPath);
+          : fs.createReadStream(servedPath);
         res.stream(stream, contentType);
       } catch (err: any) {
-        if (err.code === 'ENOENT') {
+        if (
+          err.code === 'ENOENT' ||
+          err.code === 'ENOTDIR' ||
+          err.code === 'ENAMETOOLONG'
+        ) {
           res.status(404).send(null, 'File not found');
         } else {
           res.status(500).send(null, 'Internal Server Error');

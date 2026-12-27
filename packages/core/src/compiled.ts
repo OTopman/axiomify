@@ -30,6 +30,8 @@ export interface CompiledState {
    * common case (no response schema) — saves one object allocation per request.
    */
   hasResponseSchema: boolean;
+  /** Precomputed `${method}:${path}` key to avoid per-request string allocation. */
+  routeId?: string;
 }
 
 /**

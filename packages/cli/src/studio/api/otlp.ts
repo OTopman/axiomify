@@ -44,6 +44,8 @@ function notifyTracesUpdated(): void {
   }
 }
 
+const DANGEROUS_ATTR_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 /**
  * Normalise OTLP attribute value to normal JS primitive.
  */
@@ -59,9 +61,15 @@ function parseAttributeValue(val: any): any {
   }
   if ('kvlistValue' in val) {
     const values = val.kvlistValue.values || [];
-    const obj: Record<string, any> = {};
+    const obj: Record<string, any> = Object.create(null);
     for (const item of values) {
-      obj[item.key] = parseAttributeValue(item.value);
+      if (
+        item &&
+        typeof item.key === 'string' &&
+        !DANGEROUS_ATTR_KEYS.has(item.key)
+      ) {
+        obj[item.key] = parseAttributeValue(item.value);
+      }
     }
     return obj;
   }
@@ -72,10 +80,16 @@ function parseAttributeValue(val: any): any {
  * Convert OTLP key-value attribute array to a normal JS object.
  */
 function parseAttributes(attributes: any[]): Record<string, any> {
-  const result: Record<string, any> = {};
+  const result: Record<string, any> = Object.create(null);
   if (!Array.isArray(attributes)) return result;
   for (const attr of attributes) {
-    if (attr && typeof attr === 'object' && 'key' in attr && 'value' in attr) {
+    if (
+      attr &&
+      typeof attr === 'object' &&
+      typeof attr.key === 'string' &&
+      !DANGEROUS_ATTR_KEYS.has(attr.key) &&
+      'value' in attr
+    ) {
       result[attr.key] = parseAttributeValue(attr.value);
     }
   }

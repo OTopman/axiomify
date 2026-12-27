@@ -1,6 +1,5 @@
 import { Axiomify } from '@axiomify/core';
 import { Maskify } from 'maskify-ts';
-import 'reflect-metadata';
 import pc from 'picocolors';
 
 export interface LoggerOptions {
@@ -87,6 +86,28 @@ const LEVEL_RANK: Record<LogLevel, number> = {
   fatal: 5,
 };
 
+function safeStringifyLog(value: unknown, space?: number): string {
+  const ancestors: object[] = [];
+  return JSON.stringify(
+    value,
+    function (_key, val) {
+      if (typeof val === 'bigint') return val.toString();
+      if (val && typeof val === 'object') {
+        while (
+          ancestors.length > 0 &&
+          ancestors[ancestors.length - 1] !== this
+        ) {
+          ancestors.pop();
+        }
+        if (ancestors.includes(val)) return '[Circular]';
+        ancestors.push(val);
+      }
+      return val;
+    },
+    space,
+  );
+}
+
 export function useLogger(app: Axiomify, options: LoggerOptions = {}): void {
   const sensitiveFields = options.sensitiveFields ?? [
     'password',
@@ -154,22 +175,19 @@ export function useLogger(app: Axiomify, options: LoggerOptions = {}): void {
         level.toUpperCase(),
       )} ${pc.bold(message)}`;
       const details = Object.keys(maskedMeta).length
-        ? `\n${pc.dim(JSON.stringify(maskedMeta, (_, v) => (typeof v === 'bigint' ? v.toString() : v), 2))}`
+        ? `\n${pc.dim(safeStringifyLog(maskedMeta, 2))}`
         : '';
       console.log(`${summary}${details}`);
       return;
     }
 
     process.stdout.write(
-      `${JSON.stringify(
-        {
-          timestamp,
-          level: level.toUpperCase(),
-          message,
-          ...maskedMeta,
-        },
-        (_, v) => (typeof v === 'bigint' ? v.toString() : v),
-      )}\n`,
+      `${safeStringifyLog({
+        timestamp,
+        level: level.toUpperCase(),
+        message,
+        ...maskedMeta,
+      })}\n`,
     );
   };
 

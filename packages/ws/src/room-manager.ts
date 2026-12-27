@@ -34,25 +34,41 @@ import type {
   RequestState,
   WsClient,
 } from '@axiomify/core';
-import { wsClientMap } from './client-map';
-import { Room } from './room';
-import { WS_CTL_CHANNEL, wsRoomChannel } from './broker';
+import { createRequire } from 'node:module';
+import * as path from 'node:path';
 import type {
   WsBroker,
   WsBrokerControlMessage,
   WsBrokerEnvelope,
 } from './broker';
+import { WS_CTL_CHANNEL, wsRoomChannel } from './broker';
+import { wsClientMap } from './client-map';
+import { Room } from './room';
 import type { RoomClient, RoomEvents, WsRoomOptions } from './types';
 
 // Optional dynamic dependency on @axiomify/security for WebSocket message sanitization
 let sanitizeInput: any = null;
-try {
-  if (typeof require !== 'undefined') {
-    sanitizeInput = require('@axiomify/security').sanitizeInput;
+function resolveSanitizeInput(): any {
+  if (sanitizeInput) return sanitizeInput;
+  const loader =
+    typeof require === 'function'
+      ? require
+      : createRequire(path.join(process.cwd(), 'package.json'));
+  try {
+    sanitizeInput = loader('@axiomify/security').sanitizeInput;
+  } catch {
+    // Try lazy ESM import if CJS resolution didn't find it
+    void import('@axiomify/security')
+      .then((mod) => {
+        if (typeof mod?.sanitizeInput === 'function') {
+          sanitizeInput = mod.sanitizeInput;
+        }
+      })
+      .catch(() => {});
   }
-} catch {
-  // Option not installed/available
+  return sanitizeInput;
 }
+resolveSanitizeInput();
 
 // ---------------------------------------------------------------------------
 // Tiny typed event emitter (no external deps)
@@ -146,6 +162,7 @@ export class RoomManager extends TypedEmitter {
 
   /** Internal map: clientId → mutable Set<roomName>. */
   private readonly _clientRooms = new Map<string, Set<string>>();
+  private readonly _pendingJoins = new Map<string, Set<Promise<void>>>();
 
   /** Max rooms a single client can join. */
   private readonly _maxRoomsPerClient: number;
@@ -176,7 +193,12 @@ export class RoomManager extends TypedEmitter {
     this._maxRoomsPerClient = options.maxRoomsPerClient ?? 50;
     this._presenceIntervalMs = options.presenceIntervalMs ?? 30_000;
     this._beforeJoin = options.beforeJoin;
-    this._allowlist = options.allowlist;
+    this._allowlist = options.allowlist
+      ? new RegExp(
+          options.allowlist.source,
+          options.allowlist.flags.replace(/[gy]/g, ''),
+        )
+      : undefined;
     this._broker = options.broker;
 
     // Subscribe to the control channel as soon as a broker is configured
@@ -729,6 +751,13 @@ export class RoomManager extends TypedEmitter {
     this._clients.delete(clientId);
     this._wsClients.delete(clientId);
     this._clientRooms.delete(clientId);
+
+    const pending = this._pendingJoins.get(clientId);
+    if (pending && pending.size > 0) {
+      Promise.allSettled(Array.from(pending)).finally(() => {
+        this._pendingJoins.delete(clientId);
+      });
+    }
   }
 
   _processAction(clientId: string, data: unknown): boolean {
@@ -776,7 +805,7 @@ export class RoomManager extends TypedEmitter {
         const runJoin = async () => {
           try {
             const wsClient = this._wsClients.get(clientId);
-            if (!wsClient) throw new Error('Client not found');
+            if (!wsClient || !this._clients.has(clientId)) return;
 
             let allowed = false;
             try {
@@ -787,17 +816,30 @@ export class RoomManager extends TypedEmitter {
               } else {
                 allowed = false;
               }
-            } catch (authErr) {
-              client.send({
-                error: 'Unauthorized',
-                code: 'ROOM_JOIN_FORBIDDEN',
-              });
+            } catch {
+              if (this._clients.has(clientId)) {
+                client.send({
+                  event: 'error',
+                  message: 'Unauthorized',
+                  code: 'ROOM_JOIN_FORBIDDEN',
+                });
+              }
+              return;
+            }
+
+            // Re-check connection state after async beforeJoin completes so
+            // disconnected sockets never acquire zombie room memberships.
+            if (
+              !this._clients.has(clientId) ||
+              !this._clientRooms.has(clientId)
+            ) {
               return;
             }
 
             if (!allowed) {
               client.send({
-                error: 'Unauthorized',
+                event: 'error',
+                message: 'Unauthorized',
                 code: 'ROOM_JOIN_FORBIDDEN',
               });
               return;
@@ -814,15 +856,25 @@ export class RoomManager extends TypedEmitter {
               });
             }
           } catch (err: any) {
-            client.send({
-              event: 'error',
-              message: err.message,
-              code: 'JOIN_FAILED',
-            });
+            if (this._clients.has(clientId)) {
+              client.send({
+                event: 'error',
+                message: err.message,
+                code: 'JOIN_FAILED',
+              });
+            }
           }
         };
 
-        runJoin();
+        let pendingSet = this._pendingJoins.get(clientId);
+        if (!pendingSet) {
+          pendingSet = new Set();
+          this._pendingJoins.set(clientId, pendingSet);
+        }
+        const joinPromise = runJoin().finally(() => {
+          pendingSet?.delete(joinPromise);
+        });
+        pendingSet.add(joinPromise);
         return true;
       }
 
@@ -1094,6 +1146,12 @@ export function wsRooms(
   app: Axiomify,
   options: WsRoomOptions = {},
 ): RoomManager {
+  if (options.sanitize === true && !resolveSanitizeInput()) {
+    throw new Error(
+      '[@axiomify/ws] `sanitize: true` requires `@axiomify/security` to be installed.',
+    );
+  }
+
   const manager = new RoomManager(options);
   const path = options.path ?? '/ws';
 
@@ -1125,10 +1183,11 @@ export function wsRooms(
       if (!clientId) return;
 
       let sanitizedData = data;
-      if (options.sanitize !== false && sanitizeInput) {
+      const sanitizer = resolveSanitizeInput();
+      if (options.sanitize !== false && sanitizer) {
         const sanitizeOpts =
           typeof options.sanitize === 'object' ? options.sanitize : undefined;
-        sanitizedData = sanitizeInput(data, sanitizeOpts);
+        sanitizedData = sanitizer(data, sanitizeOpts);
       }
 
       // Try to process as a wire-protocol action first.

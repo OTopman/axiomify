@@ -146,17 +146,53 @@ export class RedisCacheStore implements CacheStore {
   }
 
   /**
-   * Deletes all entries under `prefix` via `KEYS pattern` + `DEL`. `KEYS` is
-   * O(keyspace) and blocks Redis — fine for explicit invalidation calls, not
-   * for hot-path use. The configured `keyPrefix` scopes the pattern so only
-   * this cache's keys are examined.
+   * Deletes all entries under `prefix` using cursor-based `SCAN` (`scanIterator`
+   * for node-redis v4 or `scan` for ioredis) paired with `UNLINK`/`DEL`, falling
+   * back to `KEYS` only when a minimal/mocked client provides neither.
    */
   public async deleteByPrefix(prefix: string): Promise<void> {
     const pattern = `${escapeGlob(this.prefix + prefix)}*`;
-    const keys = await this.client.keys(pattern);
-    if (keys.length > 0) {
-      await this.client.del(keys);
+    const c = this.client as any;
+    const removeBatch = async (keys: string[]) => {
+      if (keys.length === 0) return;
+      if (typeof c.unlink === 'function') {
+        await c.unlink(keys);
+      } else {
+        await this.client.del(keys);
+      }
+    };
+
+    if (typeof c.scanIterator === 'function') {
+      const batch: string[] = [];
+      for await (const k of c.scanIterator({ MATCH: pattern, COUNT: 100 })) {
+        if (typeof k === 'string') batch.push(k);
+        if (batch.length >= 100) {
+          await removeBatch(batch.splice(0, batch.length));
+        }
+      }
+      await removeBatch(batch);
+      return;
     }
+
+    if (typeof c.scan === 'function') {
+      let cursor: string | number = '0';
+      do {
+        const res: any = await c.scan(cursor, 'MATCH', pattern, 'COUNT', 100);
+        if (Array.isArray(res)) {
+          cursor = String(res[0]);
+          await removeBatch(res[1] ?? []);
+        } else if (res && typeof res === 'object') {
+          cursor = String(res.cursor ?? '0');
+          await removeBatch(res.keys ?? []);
+        } else {
+          break;
+        }
+      } while (String(cursor) !== '0');
+      return;
+    }
+
+    const keys = await this.client.keys(pattern);
+    await removeBatch(keys);
   }
 
   public async acquireRefreshLock(

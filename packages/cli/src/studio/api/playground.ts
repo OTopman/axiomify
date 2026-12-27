@@ -156,6 +156,37 @@ export async function handleGetPlaygroundSdk(
   }
 }
 
+let studioAllowExec = false;
+
+export function setPlaygroundAllowExec(enabled: boolean): void {
+  studioAllowExec = enabled;
+}
+
+const ALLOWED_PLAYGROUND_TARGETS = new Set(['typescript', 'python', 'dart']);
+
+function buildSandboxExecEnv(): NodeJS.ProcessEnv {
+  const safeEnv: NodeJS.ProcessEnv = {};
+  const allowlist = [
+    'PATH',
+    'HOME',
+    'TMPDIR',
+    'TEMP',
+    'TMP',
+    'LANG',
+    'LC_ALL',
+    'USER',
+    'LOGNAME',
+    'SystemRoot',
+    'COMSPEC',
+  ];
+  for (const key of allowlist) {
+    if (process.env[key] !== undefined) {
+      safeEnv[key] = process.env[key];
+    }
+  }
+  return safeEnv;
+}
+
 export async function handlePostPlaygroundExecute(
   req: IncomingMessage,
   res: ServerResponse,
@@ -170,13 +201,13 @@ export async function handlePostPlaygroundExecute(
     // It is therefore disabled by default and must be explicitly opted into
     // via AXIOMIFY_STUDIO_ALLOW_EXEC=true, and even then should only be used
     // on a trusted, single-user host. Do not enable on shared machines.
-    if (process.env.AXIOMIFY_STUDIO_ALLOW_EXEC !== 'true') {
+    if (!studioAllowExec && process.env.AXIOMIFY_STUDIO_ALLOW_EXEC !== 'true') {
       sendJson(
         res,
         {
           error: 'Playground code execution is disabled',
           message:
-            'Set AXIOMIFY_STUDIO_ALLOW_EXEC=true to enable running SDK snippets. ' +
+            'Pass --allow-exec to `axiomify studio` (or set AXIOMIFY_STUDIO_ALLOW_EXEC=true in your shell) to enable running SDK snippets. ' +
             'This runs arbitrary code unsandboxed with the Studio process privileges — only enable on a trusted local machine.',
         },
         403,
@@ -188,8 +219,16 @@ export async function handlePostPlaygroundExecute(
     const body = JSON.parse(raw);
     const { code, target = 'typescript' } = body;
 
-    if (!code) {
+    if (!code || typeof code !== 'string') {
       sendJson(res, { error: 'Missing code parameter' }, 400);
+      return;
+    }
+    if (!ALLOWED_PLAYGROUND_TARGETS.has(String(target))) {
+      sendJson(
+        res,
+        { error: `Unsupported playground target: ${String(target)}` },
+        400,
+      );
       return;
     }
 
@@ -203,10 +242,16 @@ export async function handlePostPlaygroundExecute(
       `.axiomify-playground-tmp-${randomSuffix}`,
     );
     await fs.mkdir(tmpDir, { recursive: true });
+    const tmpRootWithSep = tmpDir.endsWith(path.sep)
+      ? tmpDir
+      : tmpDir + path.sep;
 
     // Write generated SDK files
     for (const file of sdkData.files) {
-      const fullPath = path.join(tmpDir, file.path);
+      const fullPath = path.resolve(tmpDir, file.path);
+      if (fullPath !== tmpDir && !fullPath.startsWith(tmpRootWithSep)) {
+        throw new Error(`Invalid generated SDK file path: ${file.path}`);
+      }
       await fs.mkdir(path.dirname(fullPath), { recursive: true });
       await fs.writeFile(fullPath, file.content, 'utf8');
     }
@@ -245,6 +290,7 @@ export async function handlePostPlaygroundExecute(
         const { stdout, stderr } = await execPromise('node run.js', {
           cwd: tmpDir,
           timeout: 5000,
+          env: buildSandboxExecEnv(),
         });
         const logs = stdout ? stdout.trim().split('\n') : [];
         const errors = stderr ? stderr.trim().split('\n') : [];
@@ -262,6 +308,7 @@ export async function handlePostPlaygroundExecute(
         const { stdout, stderr } = await execPromise('python3 main.py', {
           cwd: tmpDir,
           timeout: 5000,
+          env: buildSandboxExecEnv(),
         });
         const logs = stdout ? stdout.trim().split('\n') : [];
         const errors = stderr ? stderr.trim().split('\n') : [];
@@ -276,10 +323,16 @@ export async function handlePostPlaygroundExecute(
     } else if (target === 'dart') {
       await fs.writeFile(path.join(tmpDir, 'main.dart'), code, 'utf8');
       try {
-        await execPromise('dart pub get', { cwd: tmpDir, timeout: 10000 });
+        const childEnv = buildSandboxExecEnv();
+        await execPromise('dart pub get', {
+          cwd: tmpDir,
+          timeout: 10000,
+          env: childEnv,
+        });
         const { stdout, stderr } = await execPromise('dart run main.dart', {
           cwd: tmpDir,
           timeout: 5000,
+          env: childEnv,
         });
         const logs = stdout ? stdout.trim().split('\n') : [];
         const errors = stderr ? stderr.trim().split('\n') : [];

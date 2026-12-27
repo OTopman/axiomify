@@ -55,7 +55,7 @@ function pathToFilename(routePath: string): string {
   return cleaned || 'root';
 }
 
-function generateRouteSource(
+export function generateRouteSource(
   method: string,
   routePath: string,
   opts: ScaffoldRouteOptions,
@@ -150,10 +150,10 @@ function generateRouteSource(
       ? `      body: z.object({\n        // TODO — define request body shape\n      }),`
       : '',
     `      // response: z.object({ /* response shape */ }),`,
-    `    },`,
     `      // OpenAPI metadata (tags, summary, operationId etc.) lives in schema: too`,
     `      tags: ['${pathToFilename(routePath).split('-')[0] || 'general'}'],`,
-    `      summary: '${method} ${routePath}',`,
+    `      summary: '${method} ${routePath.replace(/['\\\r\n]/g, '')}',`,
+    `    },`,
     plugins.length > 0 ? `    plugins: [${plugins.join(', ')}],` : '',
     `    handler: async (${paramKeys.length > 0 || method !== 'GET' ? 'req' : '_req'}, res) => {`,
     method === 'POST'

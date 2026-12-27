@@ -16,6 +16,7 @@ export interface StudioCommandOptions {
   port?: string;
   open?: boolean;
   appUrl?: string;
+  allowExec?: boolean;
 }
 
 export async function runStudio(
@@ -43,5 +44,6 @@ export async function runStudio(
     port,
     open: options.open,
     appUrl: options.appUrl,
+    allowExec: options.allowExec,
   });
 }

@@ -228,9 +228,10 @@ export async function handlePostRequest(
       const chunks: Buffer[] = [];
       if (body && typeof body === 'object') {
         for (const [key, value] of Object.entries(body)) {
+          const safeKey = String(key).replace(/[\r\n"]/g, '');
           chunks.push(
             Buffer.from(
-              `--${boundary}\r\nContent-Disposition: form-data; name="${key}"\r\n\r\n${String(value)}\r\n`,
+              `--${boundary}\r\nContent-Disposition: form-data; name="${safeKey}"\r\n\r\n${String(value)}\r\n`,
             ),
           );
         }

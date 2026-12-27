@@ -172,14 +172,16 @@ function secretMatches(secret: string, hashedKey: string): boolean {
     );
   }
 
-  // Dummy PBKDF2 pass for unknown or unsupported hash formats so lookups take constant time
-  pbkdf2Sync(
-    'axiomify-dummy',
+  // Dummy PBKDF2 pass at full PBKDF2_ITERATIONS for unknown key ids or
+  // unsupported hash formats so lookups take constant work (no timing oracle).
+  const dummy = pbkdf2Sync(
+    secret || 'axiomify-dummy',
     DUMMY_PBKDF2_SALT,
-    1,
+    PBKDF2_ITERATIONS,
     PBKDF2_KEYLEN,
     PBKDF2_DIGEST,
   );
+  timingSafeEqual(dummy, dummy);
   return false;
 }
 

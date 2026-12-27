@@ -8,8 +8,8 @@ import type {
 } from '@axiomify/core';
 import { makeSerialize } from '@axiomify/core';
 import type { Readable, Transform } from 'node:stream';
-import * as zlib from 'node:zlib';
 import { promisify } from 'node:util';
+import * as zlib from 'node:zlib';
 
 /** Content-Encoding tokens this plugin can produce. */
 export type CompressEncoding = 'br' | 'gzip' | 'deflate' | 'zstd';
@@ -353,7 +353,15 @@ export function useCompress(
     const isUntransformable = (): boolean => {
       if (isCompressionDisabled(req)) return true;
       if (res.getHeader('Content-Encoding')) return true;
-      if (res.statusCode === 206 || res.getHeader('Content-Range')) return true;
+      if (
+        res.statusCode === 204 ||
+        res.statusCode === 205 ||
+        res.statusCode === 206 ||
+        res.statusCode === 304 ||
+        res.getHeader('Content-Range')
+      ) {
+        return true;
+      }
       const cacheControl = res.getHeader('Cache-Control');
       if (
         cacheControl &&
@@ -483,6 +491,12 @@ export function useCompress(
       res.removeHeader('Content-Length');
       const transform = createCompressStream(encoding, options);
       readable.on('error', (err: Error) => transform.destroy(err));
+      transform.on('close', () => {
+        if (!readable.destroyed) readable.destroy();
+      });
+      transform.on('error', (err: Error) => {
+        if (!readable.destroyed) readable.destroy(err);
+      });
       originalStream(readable.pipe(transform), ct);
     };
   });

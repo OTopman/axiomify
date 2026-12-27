@@ -4,6 +4,12 @@ export interface CircuitBreakerConfig {
   halfOpenMaxProbeRequests: number; // probe request count in HALF_OPEN
 }
 
+export const DEFAULT_CIRCUIT_BREAKER_CONFIG: CircuitBreakerConfig = {
+  failureThreshold: 5,
+  cooldownPeriodMs: 10000,
+  halfOpenMaxProbeRequests: 3,
+};
+
 export class CircuitBreakerError extends Error {
   constructor(message: string) {
     super(message);
@@ -16,14 +22,11 @@ export class CircuitBreaker {
   private failures = 0;
   private lastStateChange: number = Date.now();
   private halfOpenSuccessfulRequests = 0;
+  private readonly config: CircuitBreakerConfig;
 
-  constructor(
-    private config: CircuitBreakerConfig = {
-      failureThreshold: 5,
-      cooldownPeriodMs: 10000,
-      halfOpenMaxProbeRequests: 3,
-    },
-  ) {}
+  constructor(config: Partial<CircuitBreakerConfig> = {}) {
+    this.config = { ...DEFAULT_CIRCUIT_BREAKER_CONFIG, ...config };
+  }
 
   async run<T>(fn: () => Promise<T>): Promise<T> {
     this.checkState();

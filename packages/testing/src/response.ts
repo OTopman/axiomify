@@ -4,18 +4,24 @@ import type {
   HttpMethod,
   ResponseCapabilities,
   SerializerInput,
+  SseEvent,
+  SseFrameMeta,
+  SseStreamOptions,
 } from '@axiomify/core';
-import { serializeCookie } from '@axiomify/core';
+import {
+  formatSseFrame,
+  HEADER_INJECTION_PATTERN,
+  isValidHeaderName,
+  serializeCookie,
+  streamSseAsyncIterable,
+} from '@axiomify/core';
 import type { Readable } from 'node:stream';
 import { parseSetCookie, type ParsedSetCookie } from './set-cookie';
-
-// Same response-splitting guard the native adapter enforces — tests should
-// catch CR/LF injection into header values, not mask it.
-const HEADER_INJECTION_PATTERN = /[\r\n\0]/;
 
 const TEST_CAPABILITIES: ResponseCapabilities = {
   sse: true,
   streaming: true,
+  trailers: true,
 };
 
 /** A single Server-Sent Event captured by the test response. */
@@ -24,6 +30,10 @@ export interface CapturedSseEvent {
   data: unknown;
   /** The `event:` field, when one was provided. */
   event?: string;
+  /** The `id:` field, when one was provided. */
+  id?: string;
+  /** The `retry:` field in ms, when one was provided. */
+  retry?: number;
 }
 
 /**
@@ -67,6 +77,7 @@ export class TestResponse implements AxiomifyResponse {
   private readonly _serialize: (input: SerializerInput) => unknown;
   private readonly _serializeInput: SerializerInput;
   private _headers: Record<string, string> = {};
+  private _trailers: Record<string, string> = {};
   private _setCookies: string[] = [];
   private _body = '';
   private _sseText = '';
@@ -101,12 +112,15 @@ export class TestResponse implements AxiomifyResponse {
   }
 
   header(key: string, value: string): this {
-    if (
-      HEADER_INJECTION_PATTERN.test(key) ||
-      HEADER_INJECTION_PATTERN.test(value)
-    ) {
+    if (!isValidHeaderName(key)) {
       throw new Error(
-        '[@axiomify/testing] header() rejected CR/LF in name or value ' +
+        '[@axiomify/testing] header() rejected invalid header name ' +
+          '(response splitting prevention) — same guard as @axiomify/native.',
+      );
+    }
+    if (HEADER_INJECTION_PATTERN.test(value)) {
+      throw new Error(
+        '[@axiomify/testing] header() rejected CR/LF or NUL in header value ' +
           '(response splitting prevention) — same guard as @axiomify/native.',
       );
     }
@@ -120,6 +134,23 @@ export class TestResponse implements AxiomifyResponse {
 
   removeHeader(key: string): this {
     delete this._headers[key.toLowerCase()];
+    return this;
+  }
+
+  setTrailer(name: string, value: string): this {
+    if (!isValidHeaderName(name)) {
+      throw new Error(
+        '[@axiomify/testing] setTrailer() rejected invalid header name ' +
+          '(response splitting prevention).',
+      );
+    }
+    if (HEADER_INJECTION_PATTERN.test(value)) {
+      throw new Error(
+        '[@axiomify/testing] setTrailer() rejected CR/LF or NUL in trailer value ' +
+          '(response splitting prevention).',
+      );
+    }
+    this._trailers[name.toLowerCase()] = value;
     return this;
   }
 
@@ -231,22 +262,30 @@ export class TestResponse implements AxiomifyResponse {
     // process alive. The requested interval is captured in sseHeartbeatMs.
   }
 
-  sseSend(data: unknown, event?: string): void {
+  sseSend(data: unknown, event?: string, meta?: SseFrameMeta): void {
+    const frame = formatSseFrame(data, event, meta);
     if (!this.headersSent) this.sseInit();
-    this.sseEvents.push(event === undefined ? { data } : { data, event });
+    const captured: CapturedSseEvent = { data };
+    if (event !== undefined) captured.event = event;
+    if (meta?.id !== undefined) captured.id = meta.id;
+    if (meta?.retry !== undefined) captured.retry = meta.retry;
+    this.sseEvents.push(captured);
+    this._sseText += frame;
+  }
 
-    // Frame exactly like NativeResponse.sseSend() so `body` shows the raw
-    // wire format an EventSource client would receive.
-    const parts: string[] = [];
-    if (event) parts.push('event: ', event, '\n');
-    if (data !== undefined && data !== null) {
-      const serialized = typeof data === 'string' ? data : JSON.stringify(data);
-      for (const line of serialized.split('\n')) {
-        parts.push('data: ', line, '\n');
-      }
+  async sse(
+    source: AsyncIterable<SseEvent>,
+    options?: SseStreamOptions,
+  ): Promise<void> {
+    const reqSignal = (
+      this._serializeInput.req as { signal?: AbortSignal } | undefined
+    )?.signal;
+    await streamSseAsyncIterable(this, source, options, reqSignal);
+    if (!this._streamEnded) {
+      this._streamEnded = true;
+      this._onStreamClose?.();
     }
-    parts.push('\n');
-    this._sseText += parts.join('');
+    this._finish();
   }
 
   get onStreamClose(): (() => void) | null {
@@ -275,6 +314,11 @@ export class TestResponse implements AxiomifyResponse {
     const lines = this._allSetCookieLines();
     if (lines.length > 0) out['set-cookie'] = lines;
     return out;
+  }
+
+  /** Trailing headers queued via `res.setTrailer()`, lowercased. */
+  get trailers(): Record<string, string> {
+    return { ...this._trailers };
   }
 
   /** Raw response body string (SSE responses show the framed event text). */

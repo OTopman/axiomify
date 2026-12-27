@@ -2,19 +2,28 @@
  * Python Client Emitter.
  * Emits asynchronous HTTP client using httpx and Pydantic v2.
  */
-import { Emitter } from '../../emitter';
 import type { IREndpoint, IRSchema, IRTypeRef } from '../../../ir/types';
+import { Emitter } from '../../emitter';
+import {
+  assertSafeIdentifier,
+  escapeDoubleQuoted,
+  escapePythonDocstring,
+  toSafeSnakeIdent,
+} from '../../sanitize';
 
 export class PythonClientEmitter {
   constructor(
     private schema: IRSchema,
     private className: string = 'ApiClient',
-  ) {}
+  ) {
+    assertSafeIdentifier(className, 'className', 'general');
+  }
 
   emitAll(): string {
     const emitter = new Emitter('    ');
 
     emitter.line(`import httpx`);
+    emitter.line(`from urllib.parse import quote`);
     emitter.line(`from typing import Optional, Dict, Any, List, Union`);
     emitter.line(`from datetime import datetime`);
     emitter.line(`from . import types`);
@@ -71,20 +80,21 @@ export class PythonClientEmitter {
       () => {
         if (ep.summary || ep.description) {
           emitter.line(`"""`);
-          if (ep.summary) emitter.line(ep.summary);
-          if (ep.description) emitter.line(ep.description);
+          if (ep.summary) emitter.line(escapePythonDocstring(ep.summary));
+          if (ep.description)
+            emitter.line(escapePythonDocstring(ep.description));
           emitter.line(`"""`);
         }
 
-        const method = ep.method?.toLowerCase() || 'get';
-        const pathTemplate = ep.path || '/';
+        const method =
+          (ep.method?.toLowerCase() || 'get').replace(/[^a-z]/g, '') || 'get';
+        const pathTemplate = escapeDoubleQuoted(ep.path || '/');
 
-        // Path parameter replacement: {id} -> {self.toSnakeCase(id)}
         let pathExpr = pathTemplate;
         for (const p of ep.pathParams) {
           pathExpr = pathExpr.replace(
             `{${p.name}}`,
-            `{${this.toSnakeCase(p.name)}}`,
+            `{quote(str(${this.toSnakeCase(p.name)}), safe='')}`,
           );
         }
 
@@ -96,7 +106,7 @@ export class PythonClientEmitter {
           emitter.line(`params = {`);
           for (const q of ep.queryParams) {
             const snakeName = this.toSnakeCase(q.name);
-            emitter.line(`    "${q.name}": ${snakeName},`);
+            emitter.line(`    "${escapeDoubleQuoted(q.name)}": ${snakeName},`);
           }
           emitter.line(`}`);
           reqOpts += `, params={k: v for k, v in params.items() if v is not None}`;
@@ -158,9 +168,6 @@ export class PythonClientEmitter {
   }
 
   private toSnakeCase(str: string): string {
-    return str
-      .replace(/([A-Z])/g, '_$1')
-      .toLowerCase()
-      .replace(/^_/, '');
+    return toSafeSnakeIdent(str);
   }
 }

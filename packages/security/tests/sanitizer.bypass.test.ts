@@ -147,6 +147,19 @@ describe('sanitizeXss — single-pass bypass regression (CWE-80)', () => {
     const input = '&lt;b&gt;bold&lt;/b&gt;';
     expect(xss(input)).toBe(input);
   });
+
+  it('respects word boundaries on <scripting>/</scripting>, leaves unclosed tags, and runs in linear time on ReDoS payloads', () => {
+    expect(xss('<scripting>safe</scripting>')).toBe(
+      '<scripting>safe</scripting>',
+    );
+    expect(xss('<script>a</scripting>b</script>')).toBe('');
+    expect(xss('<script>unclosed')).toBe('<script>unclosed');
+
+    const start = performance.now();
+    const crafted = '<' + ' '.repeat(50_000) + '<script>' + ' '.repeat(50_000);
+    expect(xss(crafted)).toBe(crafted);
+    expect(performance.now() - start).toBeLessThan(250);
+  });
 });
 
 describe('sanitizeInput — object and array recursion', () => {

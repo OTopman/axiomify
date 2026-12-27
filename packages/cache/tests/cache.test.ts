@@ -1038,4 +1038,77 @@ describe('createCacheModule', () => {
     await app.handle(makeReq({ path: '/custom' }), res2);
     expect(res2.headers['X-Cache']).toBe('HIT');
   });
+
+  it('replays custom headers, respects removeHeader & Set-Cookie bypass, and releases SWR locks on stream/error', async () => {
+    vi.useFakeTimers();
+    const app = new Axiomify();
+    const store = new MemoryCacheStore();
+    useCache(app, {
+      store,
+      routes: ['/'],
+      defaultTtl: 1,
+      staleWhileRevalidate: 60,
+    });
+
+    app.route({
+      method: 'GET',
+      path: '/hdrs',
+      handler: (_req, res) => {
+        res.header('X-Keep', 'yes');
+        res.header('X-Drop', 'no');
+        res.removeHeader('X-Drop');
+        res.send({ ok: true });
+      },
+    });
+    app.route({
+      method: 'GET',
+      path: '/set-cookie-hdr',
+      handler: (_req, res) => {
+        res.header('Set-Cookie', 'sid=1');
+        res.send({ ok: true });
+      },
+    });
+    let swrMode: 'ok' | 'stream' | 'throw' = 'ok';
+    app.route({
+      method: 'GET',
+      path: '/swr-release',
+      handler: (_req, res) => {
+        if (swrMode === 'stream') {
+          res.stream({} as any, 'text/plain');
+          return;
+        }
+        if (swrMode === 'throw') {
+          throw new Error('swr-crash');
+        }
+        res.sendRaw('ok', 'text/plain');
+        res.sendRaw('ignored-after-sent', 'text/plain');
+      },
+    });
+
+    const h1 = makeRes();
+    await app.handle(makeReq({ path: '/hdrs' }), h1);
+    const h2 = makeRes();
+    await app.handle(makeReq({ path: '/hdrs' }), h2);
+    expect(h2.headers['X-Cache']).toBe('HIT');
+    expect(h2.headers['x-keep']).toBe('yes');
+    expect(h2.headers['x-drop']).toBeUndefined();
+
+    // Set-Cookie via res.header prevents caching
+    const sc1 = makeRes();
+    await app.handle(makeReq({ path: '/set-cookie-hdr' }), sc1);
+    expect(sc1.headers['X-Cache']).toBeUndefined();
+
+    // SWR lock release on res.stream() and on thrown error
+    await app.handle(makeReq({ path: '/swr-release' }), makeRes());
+    vi.advanceTimersByTime(2_000);
+    swrMode = 'stream';
+    await app.handle(makeReq({ path: '/swr-release' }), makeRes());
+    swrMode = 'throw';
+    await app.handle(makeReq({ path: '/swr-release' }), makeRes());
+    swrMode = 'ok';
+    const recovered = makeRes();
+    await app.handle(makeReq({ path: '/swr-release' }), recovered);
+    expect(recovered.headers['X-Cache']).toBe('EXPIRED');
+    vi.useRealTimers();
+  });
 });

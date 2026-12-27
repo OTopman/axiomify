@@ -762,4 +762,24 @@ describe('OpenApiGenerator — additional coverage', () => {
     const schema = body.content['multipart/form-data'].schema;
     expect(schema.properties.doc.description).toBe('A document file');
   });
+
+  it('emits root-level OpenAPI 3.1.0 webhooks when configured', () => {
+    const app = new Axiomify();
+    const gen = new OpenApiGenerator(app as any, {
+      info: { title: 'Webhooks API', version: '1.0.0' },
+      webhooks: {
+        orderCreated: {
+          post: {
+            summary: 'Order created webhook',
+            responses: { '200': { description: 'Acknowledged' } },
+          },
+        },
+      },
+    });
+    const spec = gen.generate();
+    expect(spec.openapi).toBe('3.1.0');
+    expect((spec.webhooks as any)?.orderCreated?.post?.summary).toBe(
+      'Order created webhook',
+    );
+  });
 });

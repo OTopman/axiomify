@@ -36,19 +36,28 @@ jobs:
         run: npm ci
 
       - name: Security Audit
-        run: npm audit --audit-level=high || true
+        run: npm audit --audit-level=high
 
       - name: Lint, format, docs, and package policy
         run: npm run check
 
-      - name: Typecheck & Build
+      - name: Build Packages
         run: npm run build
+
+      - name: Typecheck
+        run: npm run typecheck
 
       - name: Enforce published CLI size budget
         run: npm run check:package-size
 
       - name: Run Tests & Coverage
         run: npm run coverage
+
+      - name: Run Security, Wycheproof & Fuzz Suites
+        run: npx vitest run packages/auth/tests/jwt.wycheproof.test.ts packages/native/tests/smuggling.test.ts packages/native/tests/query-parser.fuzz.test.ts packages/native/tests/body-parser.fuzz.test.ts packages/static/tests/static.fuzz.test.ts packages/core/tests/cookies.fuzz.test.ts
+
+      - name: Run Starter Kit Contract Tests
+        run: npx vitest run starters/rest-api/tests starters/saas-api/tests starters/realtime-api/tests starters/graphql-api/tests
 
       - name: Report extended CLI and Studio coverage
         if: matrix.node-version == 22

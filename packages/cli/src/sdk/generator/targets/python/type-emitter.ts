@@ -2,9 +2,15 @@
  * Python Type Emitter.
  * Emits Pydantic v2 models and standard python enums.
  */
-import { Emitter } from '../../emitter';
 import { TypeGraph } from '../../../ir/type-graph';
 import type { IRSchema, IRType, IRTypeRef } from '../../../ir/types';
+import { Emitter } from '../../emitter';
+import {
+  assertSafeIdentifier,
+  escapeDoubleQuoted,
+  escapePythonDocstring,
+  toSafeSnakeIdent,
+} from '../../sanitize';
 
 export class PythonTypeEmitter {
   constructor(
@@ -34,9 +40,10 @@ export class PythonTypeEmitter {
   }
 
   private emitType(emitter: Emitter, type: IRType): void {
+    const typeId = assertSafeIdentifier(type.id, 'type', 'general');
     switch (type.kind) {
       case 'object':
-        emitter.block(`class ${type.id}(BaseModel):`, ``, () => {
+        emitter.block(`class ${typeId}(BaseModel):`, ``, () => {
           if (type.description) this.emitDoc(emitter, type.description);
 
           emitter.line(
@@ -51,21 +58,20 @@ export class PythonTypeEmitter {
 
           for (const field of type.fields) {
             const pyType = this.renderTypeRef(field.type);
+            const snake = this.toSnakeCase(field.name);
             const alias =
-              field.name !== this.toSnakeCase(field.name)
-                ? `, alias="${field.name}"`
+              field.name !== snake
+                ? `, alias="${escapeDoubleQuoted(field.name)}"`
                 : '';
             const desc = field.description
-              ? `, description="${field.description.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+              ? `, description="${escapeDoubleQuoted(field.description)}"`
               : '';
 
             if (field.required) {
-              emitter.line(
-                `${this.toSnakeCase(field.name)}: ${pyType} = Field(...${alias}${desc})`,
-              );
+              emitter.line(`${snake}: ${pyType} = Field(...${alias}${desc})`);
             } else {
               emitter.line(
-                `${this.toSnakeCase(field.name)}: Optional[${pyType}] = Field(default=None${alias}${desc})`,
+                `${snake}: Optional[${pyType}] = Field(default=None${alias}${desc})`,
               );
             }
           }
@@ -74,11 +80,13 @@ export class PythonTypeEmitter {
 
       case 'enum':
         const base = type.valueType === 'number' ? 'int' : 'str';
-        emitter.block(`class ${type.id}(${base}, Enum):`, ``, () => {
+        emitter.block(`class ${typeId}(${base}, Enum):`, ``, () => {
           if (type.description) this.emitDoc(emitter, type.description);
           for (const v of type.values) {
             const pyVal =
-              typeof v.value === 'string' ? `"${v.value}"` : v.value;
+              typeof v.value === 'string'
+                ? `"${escapeDoubleQuoted(v.value)}"`
+                : Number(v.value);
             emitter.line(`${this.toEnumKey(v.name)} = ${pyVal}`);
           }
         });
@@ -86,47 +94,50 @@ export class PythonTypeEmitter {
 
       case 'union':
         emitter.line(
-          `${type.id} = Union[${type.members.map((m: any) => this.renderTypeRef(m)).join(', ')}]`,
+          `${typeId} = Union[${type.members.map((m: any) => this.renderTypeRef(m)).join(', ')}]`,
         );
         break;
 
       case 'intersection':
         // Python doesn't have native intersection; we represent as Union or merge in preprocessing.
         // For type safety, we define it as a Union of its members or Any.
-        emitter.line(`${type.id} = Any`);
+        emitter.line(`${typeId} = Any`);
         break;
 
       case 'array':
-        emitter.line(`${type.id} = List[${this.renderTypeRef(type.items)}]`);
+        emitter.line(`${typeId} = List[${this.renderTypeRef(type.items)}]`);
         break;
 
       case 'scalar':
-        emitter.line(`${type.id} = ${this.renderScalar(type.scalar)}`);
+        emitter.line(`${typeId} = ${this.renderScalar(type.scalar)}`);
         break;
 
       case 'map':
         emitter.line(
-          `${type.id} = Dict[str, ${this.renderTypeRef(type.valueType)}]`,
+          `${typeId} = Dict[str, ${this.renderTypeRef(type.valueType)}]`,
         );
         break;
 
       case 'tuple':
         emitter.line(
-          `${type.id} = tuple[${type.elements.map((e: any) => this.renderTypeRef(e)).join(', ')}]`,
+          `${typeId} = tuple[${type.elements.map((e: any) => this.renderTypeRef(e)).join(', ')}]`,
         );
         break;
 
       case 'literal':
         const literalVal =
-          typeof type.value === 'string' ? `"${type.value}"` : type.value;
-        emitter.line(`${type.id} = Any # Literal: ${literalVal}`);
+          typeof type.value === 'string'
+            ? `"${escapeDoubleQuoted(type.value)}"`
+            : String(type.value).replace(/[\r\n]/g, ' ');
+        emitter.line(`${typeId} = Any # Literal: ${literalVal}`);
         break;
     }
   }
 
   private renderTypeRef(ref: IRTypeRef): string {
     let t = 'Any';
-    if (ref.ref) t = `"${ref.ref}"`;
+    if (ref.ref)
+      t = `"${assertSafeIdentifier(ref.ref, 'type ref', 'general')}"`;
     else if (ref.inline) {
       if (ref.inline.kind === 'scalar')
         t = this.renderScalar(ref.inline.scalar);
@@ -157,21 +168,19 @@ export class PythonTypeEmitter {
   }
 
   private toSnakeCase(str: string): string {
-    return str
-      .replace(/([A-Z])/g, '_$1')
-      .toLowerCase()
-      .replace(/^_/, '');
+    return toSafeSnakeIdent(str);
   }
 
   private toEnumKey(str: string): string {
-    return this.toSnakeCase(str)
+    const key = toSafeSnakeIdent(str)
       .toUpperCase()
       .replace(/[^A-Z0-9_]/g, '_');
+    return /^[0-9]/.test(key) ? `_${key}` : key || 'VALUE';
   }
 
   private emitDoc(emitter: Emitter, text: string): void {
     emitter.line('"""');
-    for (const l of text.split('\n')) emitter.line(l);
+    for (const l of escapePythonDocstring(text).split('\n')) emitter.line(l);
     emitter.line('"""');
   }
 }

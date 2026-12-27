@@ -1,8 +1,8 @@
 import { compiledStates } from './compiled';
+import { AxiomifyError } from './errors';
 import { defaultLogger, type AxiomifyLogger } from './internal';
 import type { HookManager } from './lifecycle';
 import { Router } from './router';
-import { AxiomifyError } from './errors';
 
 import type {
   AxiomifyRequest,
@@ -11,7 +11,7 @@ import type {
   RouteSchema,
   WsRouteDefinition,
 } from './types';
-import { ValidationCompiler } from './validation';
+import { ValidationCompiler, ValidationError } from './validation';
 
 interface RegistryOptions {
   timeout: number;
@@ -99,7 +99,24 @@ export class RouteRegistry {
 
     if (definition.plugins) pipeline.push(...definition.plugins);
     if (definition.schema) {
-      pipeline.push((req) => this.validator.execute(routeId, req));
+      const validateFn = this.validator.getRequestValidator(routeId);
+      if (validateFn) {
+        const onErrorHooks = this.hooks.hooks.onError;
+        pipeline.push((req, res) => {
+          const failure = validateFn(req);
+          if (!failure) return;
+          if (onErrorHooks.length === 0) {
+            res
+              .status(failure.statusCode)
+              .send(failure.errors, failure.message);
+            return;
+          }
+          throw new ValidationError(
+            'Request validation failed',
+            failure.errors,
+          );
+        });
+      }
     }
 
     const effectiveTimeout = definition.timeout ?? this.options.timeout;
@@ -148,6 +165,7 @@ export class RouteRegistry {
     compiledStates.set(definition as RouteDefinition, {
       pipeline,
       hasResponseSchema: !!definition.schema?.response,
+      routeId,
     });
 
     this.router.register(definition as RouteDefinition);

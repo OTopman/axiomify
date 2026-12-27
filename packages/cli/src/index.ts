@@ -34,6 +34,9 @@ function loadEnv() {
         ) {
           val = val.substring(1, val.length - 1);
         }
+        if (key === 'AXIOMIFY_STUDIO_ALLOW_EXEC') {
+          continue;
+        }
         if (!(key in process.env)) {
           process.env[key] = val;
         }
@@ -226,6 +229,11 @@ program
     'Base URL for Playground SDK requests (for example http://localhost:4000)',
   )
   .option('--no-open', 'Do not auto-open the browser')
+  .option(
+    '--allow-exec',
+    'Allow executing custom SDK code snippets in the Studio Playground',
+    false,
+  )
   .action((entry: string, options: StudioCommandOptions) =>
     runStudio(entry, options),
   );

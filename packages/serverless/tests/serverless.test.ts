@@ -351,4 +351,117 @@ describe('ServerlessAdapter', () => {
     expect(json.message).toBe('Not Found');
     expect(json.data).toBeNull();
   });
+
+  it('ignores prototype-polluting query/urlencoded keys', async () => {
+    const app = new Axiomify();
+    let seenQuery: Record<string, unknown> | null = null;
+    let seenBody: Record<string, unknown> | null = null;
+    app.route({
+      method: 'POST',
+      path: '/pollute',
+      handler: async (req, res) => {
+        seenQuery = req.query;
+        seenBody = req.body;
+        res.send({ ok: true });
+      },
+    });
+
+    const adapter = new ServerlessAdapter(app);
+    const response = await adapter.handle(
+      new Request('http://localhost/pollute?__proto__=x&constructor=y&safe=1', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: '__proto__=bad&prototype=bad&field=ok',
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(Object.getPrototypeOf(seenQuery)).toBeNull();
+    expect((seenQuery as any).safe).toBe('1');
+    expect('__proto__' in (seenQuery as any)).toBe(false);
+    expect('constructor' in (seenQuery as any)).toBe(false);
+    expect(Object.getPrototypeOf(seenBody)).toBeNull();
+    expect((seenBody as any).field).toBe('ok');
+    expect('__proto__' in (seenBody as any)).toBe(false);
+    expect('prototype' in (seenBody as any)).toBe(false);
+  });
+
+  it('rejects CR/LF/NUL in sseSend() event names in serverless responses', async () => {
+    const app = new Axiomify();
+    app.route({
+      method: 'GET',
+      path: '/sse-bad',
+      handler: async (_req, res) => {
+        expect(() => res.sseSend?.('hi', 'ev\nFAKE')).toThrow(
+          /frame injection/i,
+        );
+        res.send({ guarded: true });
+      },
+    });
+
+    const adapter = new ServerlessAdapter(app);
+    const response = await adapter.handle(
+      new Request('http://localhost/sse-bad', { method: 'GET' }),
+    );
+    expect(response.status).toBe(200);
+    expect((await response.json()).data).toEqual({ guarded: true });
+  });
+
+  it('streams Web ReadableStream responses and handles binary Uint8Array bodies without Node globals', async () => {
+    const app = new Axiomify();
+    app.route({
+      method: 'POST',
+      path: '/echo-bin',
+      handler: async (req, res) => {
+        expect(req.body).toBeInstanceOf(Uint8Array);
+        const bytes = req.body as Uint8Array;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(bytes);
+            controller.close();
+          },
+        });
+        res.stream(stream as any, 'application/octet-stream');
+      },
+    });
+
+    const adapter = new ServerlessAdapter(app);
+    const payload = new Uint8Array([1, 2, 3, 4]);
+    const response = await adapter.handle(
+      new Request('http://localhost/echo-bin', {
+        method: 'POST',
+        headers: { 'content-type': 'application/octet-stream' },
+        body: payload,
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    const out = new Uint8Array(await response.arrayBuffer());
+    expect(Array.from(out)).toEqual([1, 2, 3, 4]);
+  });
+
+  it('streams async-iterable SSE via res.sse() and closes the stream on completion', async () => {
+    const app = new Axiomify();
+    app.route({
+      method: 'GET',
+      path: '/sse-async',
+      handler: async (_req, res) => {
+        async function* events() {
+          yield { data: { n: 1 }, event: 'tick', id: '1' };
+          yield { data: 'done', id: '2' };
+        }
+        await res.sse!(events());
+      },
+    });
+
+    const adapter = new ServerlessAdapter(app);
+    const response = await adapter.handle(
+      new Request('http://localhost/sse-async'),
+    );
+    expect(response.headers.get('content-type')).toBe('text/event-stream');
+    const text = await response.text();
+    expect(text).toBe(
+      'id: 1\nevent: tick\ndata: {"n":1}\n\nid: 2\ndata: done\n\n',
+    );
+  });
 });

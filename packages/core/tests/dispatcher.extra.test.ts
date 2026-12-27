@@ -6,8 +6,8 @@
  * - error path writes correct status from err.status / err.statusCode
  */
 import { describe, expect, it, vi } from 'vitest';
-import { Axiomify, ADAPTER_LOCK_TOKEN } from '../src/index';
 import { z } from 'zod';
+import { ADAPTER_LOCK_TOKEN, Axiomify } from '../src/index';
 
 function makeAxiomifyResPair(): [any, () => string[]] {
   const events: string[] = [];
@@ -569,6 +569,7 @@ describe('Dispatcher — ValidatingResponse and error dev stack', () => {
       'header',
       'getHeader',
       'removeHeader',
+      'setTrailer',
       'send',
       'sendRaw',
       'stream',
@@ -577,6 +578,7 @@ describe('Dispatcher — ValidatingResponse and error dev stack', () => {
       'clearCookie',
       'sseInit',
       'sseSend',
+      'sse',
       'statusCode',
       'raw',
       'headersSent',
@@ -602,14 +604,16 @@ describe('Dispatcher — ValidatingResponse and error dev stack', () => {
       header: vi.fn().mockReturnThis(),
       getHeader: vi.fn(),
       removeHeader: vi.fn().mockReturnThis(),
+      setTrailer: vi.fn().mockReturnThis(),
       send: vi.fn(),
       sendRaw: vi.fn(),
       stream: vi.fn(),
-      capabilities: { sse: true, streaming: true },
+      capabilities: { sse: true, streaming: true, trailers: true },
       cookie: vi.fn().mockReturnThis(),
       clearCookie: vi.fn().mockReturnThis(),
       sseInit: vi.fn(),
       sseSend: vi.fn(),
+      sse: vi.fn(),
       statusCode: 200,
       raw: {},
       headersSent: false,
@@ -897,6 +901,434 @@ describe('Dispatcher — ValidatingResponse and error dev stack', () => {
       } finally {
         process.env.NODE_ENV = originalEnv;
       }
+    });
+
+    it('handleMatchedRouteSync covers token guard, sync fast-path, async continuations, hooks, and stackless 400s', async () => {
+      const { compiledStates } = await import('../src/compiled');
+      const { ValidationError } = await import('../src/validation');
+
+      const app = new Axiomify();
+      app.route({
+        method: 'GET',
+        path: '/sync-fast',
+        handler: (_req, res) => {
+          res.send({ fast: true });
+        },
+      });
+      app.route({
+        method: 'GET',
+        path: '/sync-async',
+        handler: async (_req, res) => {
+          await Promise.resolve();
+          res.send({ asyncFast: true });
+        },
+      });
+      app.route({
+        method: 'GET',
+        path: '/sync-throw',
+        handler: () => {
+          throw Object.assign(new Error('sync boom'), { statusCode: 418 });
+        },
+      });
+      app.route({
+        method: 'POST',
+        path: '/multi-val/:id',
+        schema: {
+          body: z.object({
+            count: z.number().int(),
+            flag: z.boolean(),
+            tags: z.array(z.number()).min(1),
+            opt: z.string().nullable().optional(),
+            kind: z.literal('a'),
+          }),
+          query: z.object({ q: z.string().min(1) }),
+          params: z.object({ id: z.string().min(1) }),
+        },
+        handler: (req, res) => {
+          res.send({ body: req.body, query: req.query, params: req.params });
+        },
+      });
+
+      const rFast = app.registeredRoutes[0];
+      const rAsync = app.registeredRoutes[1];
+      const rThrow = app.registeredRoutes[2];
+      const rMulti = app.registeredRoutes[3];
+
+      // Invalid token throws synchronously
+      expect(() =>
+        app.handleMatchedRouteSync(
+          'bad' as any,
+          makeAxiomifyReq({ path: '/sync-fast' }),
+          makeAxiomifyResPair()[0],
+          rFast,
+          undefined,
+        ),
+      ).toThrow(/ADAPTER_LOCK_TOKEN/);
+
+      // Straight-line sync fast-path returns undefined synchronously
+      const [resFast, evFast] = makeAxiomifyResPair();
+      const syncRet = app.handleMatchedRouteSync(
+        ADAPTER_LOCK_TOKEN,
+        makeAxiomifyReq({ path: '/sync-fast' }),
+        resFast,
+        rFast,
+        { extra: '1' },
+        compiledStates.get(rFast),
+      );
+      expect(syncRet).toBeUndefined();
+      expect(evFast()).toContain('send:{"fast":true}');
+
+      // Straight-line async handler wraps completion promise
+      const [resAsync, evAsync] = makeAxiomifyResPair();
+      const asyncRet = app.handleMatchedRouteSync(
+        ADAPTER_LOCK_TOKEN,
+        makeAxiomifyReq({ path: '/sync-async' }),
+        resAsync,
+        rAsync,
+        undefined,
+        compiledStates.get(rAsync),
+      );
+      await asyncRet;
+      expect(evAsync()).toContain('send:{"asyncFast":true}');
+
+      // Straight-line sync throw goes through error handler
+      const [resThrow, evThrow] = makeAxiomifyResPair();
+      await app.handleMatchedRouteSync(
+        ADAPTER_LOCK_TOKEN,
+        makeAxiomifyReq({ path: '/sync-throw' }),
+        resThrow,
+        rThrow,
+        undefined,
+        compiledStates.get(rThrow),
+      );
+      expect(evThrow()).toContain('status:418');
+
+      // Multi-source validation: coercion + valid + stackless 400 when no onError hook
+      const [resValOk, evValOk] = makeAxiomifyResPair();
+      await app.handleMatchedRouteSync(
+        ADAPTER_LOCK_TOKEN,
+        makeAxiomifyReq({
+          method: 'POST',
+          path: '/multi-val/42',
+          body: {
+            count: '7',
+            flag: 'true',
+            tags: ['1'],
+            kind: 'a',
+            extra: 'strip',
+          },
+          query: { q: 'hi' },
+          params: { id: '42' },
+        }),
+        resValOk,
+        rMulti,
+        { id: '42' },
+        compiledStates.get(rMulti),
+      );
+      expect(evValOk().some((e) => e.includes('"count":7'))).toBe(true);
+
+      const [resValBad, evValBad] = makeAxiomifyResPair();
+      await app.handleMatchedRouteSync(
+        ADAPTER_LOCK_TOKEN,
+        makeAxiomifyReq({
+          method: 'POST',
+          path: '/multi-val/42',
+          body: { count: 'nope', flag: 'nope', tags: [], kind: 'b' },
+          query: { q: '' },
+          params: { id: '' },
+        }),
+        resValBad,
+        rMulti,
+        { id: '' },
+        compiledStates.get(rMulti),
+      );
+      expect(evValBad()).toContain('status:400');
+
+      // Async hooks (onRequest, onPreHandler, multi-step plugin, onPostHandler, onClose)
+      const order: string[] = [];
+      let caughtValidationErr: unknown = null;
+      const appHooks = new Axiomify();
+      appHooks.addHook('onRequest', async (req, res) => {
+        await Promise.resolve();
+        order.push('onRequest');
+        if (req.headers['x-short-req'])
+          res.status(200).send({ shortReq: true });
+      });
+      appHooks.addHook('onPreHandler', async (req, res) => {
+        await Promise.resolve();
+        order.push('onPreHandler');
+        if (req.headers['x-short-pre'])
+          res.status(200).send({ shortPre: true });
+      });
+      appHooks.addHook('onPostHandler', async () => {
+        await Promise.resolve();
+        order.push('onPostHandler');
+      });
+      appHooks.addHook('onClose', async () => {
+        await Promise.resolve();
+        order.push('onClose');
+      });
+      appHooks.addHook('onError', (err) => {
+        caughtValidationErr = err;
+      });
+      appHooks.route({
+        method: 'POST',
+        path: '/full-hooks',
+        plugins: [
+          async () => {
+            await Promise.resolve();
+            order.push('plugin1');
+          },
+        ],
+        schema: { body: z.object({ ok: z.boolean() }).strict() },
+        handler: async (_req, res) => {
+          await Promise.resolve();
+          order.push('handler');
+          res.send({ done: true });
+        },
+      });
+      const rFull = appHooks.registeredRoutes[0];
+
+      // Full async chain
+      const [resFull] = makeAxiomifyResPair();
+      await appHooks.handleMatchedRouteSync(
+        ADAPTER_LOCK_TOKEN,
+        makeAxiomifyReq({
+          method: 'POST',
+          path: '/full-hooks',
+          body: { ok: true },
+        }),
+        resFull,
+        rFull,
+        undefined,
+        compiledStates.get(rFull),
+      );
+      expect(order).toEqual([
+        'onRequest',
+        'onPreHandler',
+        'plugin1',
+        'handler',
+        'onPostHandler',
+        'onClose',
+      ]);
+
+      // Short-circuit in async onRequest and async onPreHandler
+      const [resShortReq, evShortReq] = makeAxiomifyResPair();
+      await appHooks.handleMatchedRouteSync(
+        ADAPTER_LOCK_TOKEN,
+        makeAxiomifyReq({
+          method: 'POST',
+          path: '/full-hooks',
+          headers: { 'x-short-req': '1' },
+        }),
+        resShortReq,
+        rFull,
+        undefined,
+        compiledStates.get(rFull),
+      );
+      expect(evShortReq()).toContain('send:{"shortReq":true}');
+
+      const [resShortPre, evShortPre] = makeAxiomifyResPair();
+      await appHooks.handleMatchedRouteSync(
+        ADAPTER_LOCK_TOKEN,
+        makeAxiomifyReq({
+          method: 'POST',
+          path: '/full-hooks',
+          headers: { 'x-short-pre': '1' },
+        }),
+        resShortPre,
+        rFull,
+        undefined,
+        compiledStates.get(rFull),
+      );
+      expect(evShortPre()).toContain('send:{"shortPre":true}');
+
+      // With onError registered, validation failure throws ValidationError to onError hook
+      const [resErrHook] = makeAxiomifyResPair();
+      await appHooks.handleMatchedRouteSync(
+        ADAPTER_LOCK_TOKEN,
+        makeAxiomifyReq({
+          method: 'POST',
+          path: '/full-hooks',
+          body: { ok: true, extra: 'disallowed' },
+        }),
+        resErrHook,
+        rFull,
+        undefined,
+        compiledStates.get(rFull),
+      );
+      expect(caughtValidationErr).toBeInstanceOf(ValidationError);
+    });
+
+    it('covers core net helpers: resolveClientIp, formatSseFrame, and streamSseAsyncIterable', async () => {
+      const { resolveClientIp, formatSseFrame, streamSseAsyncIterable } =
+        await import('../src/net');
+
+      const trusted = (ip: string) => ip.startsWith('10.');
+      expect(resolveClientIp('1.2.3.4', '9.9.9.9', trusted)).toBe('1.2.3.4');
+      expect(resolveClientIp('10.0.0.1', undefined, trusted)).toBe('10.0.0.1');
+      expect(resolveClientIp('10.0.0.1', '', trusted)).toBe('10.0.0.1');
+      expect(
+        resolveClientIp(
+          '10.0.0.1',
+          ['203.0.113.5, 10.0.0.2', '10.0.0.3'],
+          trusted,
+        ),
+      ).toBe('203.0.113.5');
+      expect(resolveClientIp('10.0.0.1', '10.0.0.2, 10.0.0.3', trusted)).toBe(
+        '10.0.0.1',
+      );
+
+      // formatSseFrame metadata & validation
+      expect(formatSseFrame({ a: 1 }, 'tick', { id: 'e1', retry: 1500 })).toBe(
+        'id: e1\nretry: 1500\nevent: tick\ndata: {"a":1}\n\n',
+      );
+      expect(() => formatSseFrame('x', 'ok', { id: 'bad\nid' })).toThrow(
+        /frame injection/,
+      );
+      expect(() => formatSseFrame('x', 'ok', { retry: -5 })).toThrow(
+        /non-negative integer/,
+      );
+
+      // streamSseAsyncIterable unsupported response, pre-aborted, and mid-stream abort cleanup
+      async function* singleGen() {
+        yield { data: 'hi', event: 'msg', id: '1', retry: 100 };
+      }
+      await expect(streamSseAsyncIterable({}, singleGen())).rejects.toThrow(
+        /does not implement SSE/,
+      );
+
+      const sentFrames: unknown[] = [];
+      const sseRes = {
+        sseInit: vi.fn(),
+        sseSend: vi.fn((...args: unknown[]) => sentFrames.push(args)),
+      };
+      const preAborted = new AbortController();
+      preAborted.abort();
+      await streamSseAsyncIterable(
+        sseRes,
+        singleGen(),
+        undefined,
+        preAborted.signal,
+      );
+      expect(sseRes.sseInit).not.toHaveBeenCalled();
+
+      let returned = false;
+      const ctrl = new AbortController();
+      const slowSource: AsyncIterable<{ data: unknown; id?: string }> = {
+        [Symbol.asyncIterator]() {
+          let i = 0;
+          return {
+            async next() {
+              i++;
+              if (i === 1)
+                return { done: false, value: { data: 'first', id: '1' } };
+              setTimeout(() => ctrl.abort(), 10);
+              return new Promise(() => {});
+            },
+            async return() {
+              returned = true;
+              return { done: true, value: undefined };
+            },
+          };
+        },
+      };
+      await streamSseAsyncIterable(
+        sseRes,
+        slowSource,
+        { heartbeatMs: 1000 },
+        ctrl.signal,
+      );
+      expect(sseRes.sseInit).toHaveBeenCalledWith(1000);
+      expect(sentFrames).toHaveLength(1);
+      expect(returned).toBe(true);
+    });
+
+    it('ValidatingResponse delegates and guards setTrailer, sseSend(meta), and sse() async iterable', async () => {
+      const { z } = await import('zod');
+      const app = new Axiomify();
+      const setTrailerSpy = vi.fn();
+      const sseSendSpy = vi.fn();
+      const sseSpy = vi.fn().mockResolvedValue(undefined);
+
+      app.route({
+        method: 'GET',
+        path: '/val-trailer-sse',
+        schema: { response: z.object({ ok: z.boolean() }) },
+        handler: async (_req, res: any) => {
+          res.setTrailer('X-Digest', 'abc');
+          res.sseSend({ n: 1 }, 'tick', { id: '1', retry: 1000 });
+          await res.sse((async function* () {})(), { heartbeatMs: 2500 });
+          res.send({ ok: true });
+        },
+      });
+
+      const capableRes: any = {
+        status: vi.fn().mockReturnThis(),
+        header: vi.fn().mockReturnThis(),
+        getHeader: vi.fn(),
+        removeHeader: vi.fn().mockReturnThis(),
+        setTrailer: setTrailerSpy,
+        sseInit: vi.fn(),
+        sseSend: sseSendSpy,
+        sse: sseSpy,
+        send: vi.fn(),
+        sendRaw: vi.fn(),
+        stream: vi.fn(),
+        capabilities: { sse: true, streaming: true, trailers: true },
+        statusCode: 200,
+        headersSent: false,
+        raw: {},
+      };
+      await app.handle(
+        makeAxiomifyReq({ path: '/val-trailer-sse' }),
+        capableRes,
+      );
+      expect(setTrailerSpy).toHaveBeenCalledWith('X-Digest', 'abc');
+      expect(sseSendSpy).toHaveBeenCalledWith({ n: 1 }, 'tick', {
+        id: '1',
+        retry: 1000,
+      });
+      expect(sseSpy).toHaveBeenCalledOnce();
+
+      // Unsupported adapter throws clear errors through ValidatingResponse
+      let trailerErr: Error | undefined;
+      let sseErr: Error | undefined;
+      const app2 = new Axiomify();
+      app2.route({
+        method: 'GET',
+        path: '/no-cap',
+        schema: { response: z.object({ ok: z.boolean() }) },
+        handler: async (_req, res: any) => {
+          try {
+            res.setTrailer('X-A', '1');
+          } catch (e: any) {
+            trailerErr = e;
+          }
+          try {
+            await res.sse((async function* () {})());
+          } catch (e: any) {
+            sseErr = e;
+          }
+          res.send({ ok: true });
+        },
+      });
+      const bareRes: any = {
+        status: vi.fn().mockReturnThis(),
+        header: vi.fn().mockReturnThis(),
+        getHeader: vi.fn(),
+        removeHeader: vi.fn().mockReturnThis(),
+        send: vi.fn(),
+        sendRaw: vi.fn(),
+        stream: vi.fn(),
+        capabilities: { sse: false, streaming: false, trailers: false },
+        statusCode: 200,
+        headersSent: false,
+        raw: {},
+      };
+      await app2.handle(makeAxiomifyReq({ path: '/no-cap' }), bareRes);
+      expect(trailerErr?.message).toMatch(/trailers/i);
+      expect(sseErr?.message).toMatch(/SSE/i);
     });
   });
 });

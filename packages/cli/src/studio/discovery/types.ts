@@ -88,6 +88,10 @@ export interface DiscoveredConfig {
   hookCount: number;
   /** Total number of registered DI services. */
   serviceCount: number;
+  /** Discovered or configured backend application base URL. */
+  appBaseUrl?: string;
+  /** Discovered or configured backend application port. */
+  appPort?: number;
 }
 
 // ─── OpenAPI Discovery ───────────────────────────────────────────────────────
@@ -170,6 +174,10 @@ export interface StudioDiscoveryResult {
   events?: DiscoveredEvent[];
   /** Application architecture mapping. */
   archMap?: ArchComponentNode[];
+  /** Discovered backend application base URL. */
+  appBaseUrl?: string;
+  /** Discovered backend application port. */
+  appPort?: number;
   /** ISO 8601 timestamp of when this discovery was performed. */
   discoveredAt: string;
 }

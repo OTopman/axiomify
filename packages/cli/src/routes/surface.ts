@@ -47,10 +47,16 @@ function zodToJsonSchema(schema: unknown): Record<string, unknown> {
     toJSONSchema?: (opts?: Record<string, unknown>) => Record<string, unknown>;
   };
   if (typeof s?.toJSONSchema === 'function') {
-    const { $schema: _dropped, ...rest } = s.toJSONSchema({
-      target: 'openApi3_1',
-    });
-    return rest;
+    try {
+      const { $schema: _dropped, ...rest } = s.toJSONSchema({
+        target: 'openApi3_1',
+        io: 'input',
+        unrepresentable: 'any',
+      });
+      return rest;
+    } catch {
+      return { type: 'object' };
+    }
   }
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires

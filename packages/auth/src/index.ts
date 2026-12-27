@@ -1,9 +1,10 @@
 import {
+  AxiomifyError,
   AxiomifyRequest,
   AxiomifyResponse,
   RouteMiddleware,
-  AxiomifyError,
 } from '@axiomify/core';
+import cluster from 'cluster';
 import { randomUUID } from 'crypto';
 import type {
   Algorithm,
@@ -11,11 +12,10 @@ import type {
   SignOptions,
   VerifyOptions,
 } from 'jsonwebtoken';
-import { sign, verify } from 'jsonwebtoken';
-import cluster from 'cluster';
+import jwt from 'jsonwebtoken';
 import type { KeyObject } from 'node:crypto';
-import { validateAlgorithmAllowlist, verifyJwt } from './jwt';
 import { JwksClient, JwksClientOptions } from './jwks';
+import { validateAlgorithmAllowlist, verifyJwt } from './jwt';
 
 export interface AuthUser {
   id: string;
@@ -204,7 +204,7 @@ async function verifyAsync(
   options: VerifyOptions,
 ): Promise<JwtPayload> {
   const payload = await new Promise((resolve, reject) =>
-    verify(token, secret, options, (err, decoded) =>
+    jwt.verify(token, secret, options, (err, decoded) =>
       err ? reject(err) : resolve(decoded),
     ),
   );
@@ -224,7 +224,7 @@ async function signAsync(
   options: SignOptions,
 ): Promise<string> {
   return (await new Promise((resolve, reject) =>
-    sign(payload, secret, options, (err, token) =>
+    jwt.sign(payload, secret, options, (err, token) =>
       err || !token
         ? reject(err ?? new Error('Token signing failed'))
         : resolve(token),
@@ -510,7 +510,11 @@ export function getAuthUser(req: AxiomifyRequest): AuthUser | undefined {
 // ─── Extended auth surface ────────────────────────────────────────────────────
 // node:crypto JWT engine (HS*/RS*/ES* signing + verification), JWKS client,
 // API-key authentication and OAuth 2.0 / OIDC Authorization Code + PKCE.
-export * from './jwt';
-export * from './jwks';
 export * from './apikey';
+export * from './jwks';
+export * from './jwt';
 export * from './oauth';
+export * from './password';
+export * from './rbac';
+export * from './redis-store';
+export * from './totp';

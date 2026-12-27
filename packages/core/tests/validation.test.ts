@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import type { AxiomifyRequest } from '../src/types';
 import { ValidationCompiler, ValidationError } from '../src/validation';
@@ -76,5 +76,76 @@ describe('ValidationCompiler', () => {
       expect(err.errors.params.id).toBeDefined();
       expect(err.errors.query).toBeUndefined();
     }
+  });
+
+  it('logs a one-time startup warning when a body schema falls back from AJV to Zod safeParse', () => {
+    const warn = vi.fn();
+    const logger = {
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn,
+      error: vi.fn(),
+    };
+    const compiler = new ValidationCompiler(logger);
+
+    // z.symbol() cannot be represented in JSON Schema 2020-12
+    compiler.compile('POST:/unrepresentable', {
+      body: z.object({ tag: z.symbol() }),
+    });
+
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toContain('POST:/unrepresentable (body)');
+
+    // Subsequent executions must still validate accurately via Zod without re-logging
+    const sym = Symbol('ok');
+    const validReq = { body: { tag: sym } } as unknown as AxiomifyRequest;
+    expect(() =>
+      compiler.execute('POST:/unrepresentable', validReq),
+    ).not.toThrow();
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    const invalidReq = { body: { tag: 'nope' } } as unknown as AxiomifyRequest;
+    expect(() => compiler.execute('POST:/unrepresentable', invalidReq)).toThrow(
+      ValidationError,
+    );
+  });
+
+  it('single-pass AJV strips unknown keys while preserving Zod overwrite checks (.trim/.toLowerCase)', () => {
+    const compiler = new ValidationCompiler();
+
+    // Pure structural schema: single-pass AJV with removeAdditional
+    compiler.compile('POST:/pure', {
+      body: z.object({
+        name: z.string().min(2),
+        age: z.number().int().min(18),
+        nested: z.object({ tag: z.string() }),
+      }),
+    });
+    const pureReq = {
+      body: {
+        name: 'Ada',
+        age: 36,
+        extra: 'strip-me',
+        nested: { tag: 'ok', nestedExtra: 'strip-me-too' },
+      },
+    } as unknown as AxiomifyRequest;
+    compiler.execute('POST:/pure', pureReq);
+    expect(pureReq.body).toEqual({
+      name: 'Ada',
+      age: 36,
+      nested: { tag: 'ok' },
+    });
+
+    // Schema with .trim() / .toLowerCase() MUST NOT skip Zod parse
+    compiler.compile('POST:/overwrite', {
+      body: z.object({
+        email: z.string().trim().toLowerCase(),
+      }),
+    });
+    const ovReq = {
+      body: { email: '  ADA@EXAMPLE.COM  ', extra: 'gone' },
+    } as unknown as AxiomifyRequest;
+    compiler.execute('POST:/overwrite', ovReq);
+    expect(ovReq.body).toEqual({ email: 'ada@example.com' });
   });
 });

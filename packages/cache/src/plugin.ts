@@ -281,6 +281,11 @@ export function useCache(app: Axiomify, options: CacheOptions = {}): CacheApi {
     kind: XCacheValue,
     ageMs: number,
   ): void => {
+    if (entry.headers) {
+      for (const [k, v] of Object.entries(entry.headers)) {
+        res.header(k, v);
+      }
+    }
     res.header('X-Cache', kind);
     res.header('Age', String(Math.max(0, Math.floor(ageMs / 1000))));
     if (entry.etag && etagMode !== false) {
@@ -297,9 +302,26 @@ export function useCache(app: Axiomify, options: CacheOptions = {}): CacheApi {
       }
     }
     res.status(entry.statusCode);
+    const bodyOut = entry.isBinary
+      ? Buffer.from(entry.payload, 'base64')
+      : entry.payload;
     // RFC 9110 §9.3.2 — HEAD responses carry headers only.
-    res.sendRaw(req.method === 'HEAD' ? '' : entry.payload, entry.contentType);
+    res.sendRaw(req.method === 'HEAD' ? '' : bodyOut, entry.contentType);
   };
+
+  const REFRESH_CLEANUP_KEY = '@axiomify/cache:refreshRelease';
+
+  const NON_CACHEABLE_HEADERS = new Set([
+    'set-cookie',
+    'content-length',
+    'content-type',
+    'etag',
+    'x-cache',
+    'age',
+    'connection',
+    'keep-alive',
+    'transfer-encoding',
+  ]);
 
   const wrapResponse = (
     req: AxiomifyRequest,
@@ -310,11 +332,25 @@ export function useCache(app: Axiomify, options: CacheOptions = {}): CacheApi {
   ): void => {
     const originalSend = res.send.bind(res);
     const originalSendRaw = res.sendRaw.bind(res);
+    const originalStream = res.stream.bind(res);
+
+    let refreshReleased = false;
+    const releaseRefreshOnce = () => {
+      if (refreshing && !refreshReleased) {
+        refreshReleased = true;
+        releaseRefresh(key);
+      }
+    };
+    if (refreshing && req.state) {
+      (req.state as Record<string, unknown>)[REFRESH_CLEANUP_KEY] =
+        releaseRefreshOnce;
+    }
 
     // Adapters keep Set-Cookie lines outside the regular header map
     // (RFC 6265 forbids folding), so getHeader('Set-Cookie') can miss
-    // cookies queued via res.cookie(). Intercept it too.
+    // cookies queued via res.cookie(). Track custom headers & set-cookie too.
     let sawSetCookie = false;
+    const capturedHeaders: Record<string, string> = Object.create(null);
     if (typeof res.cookie === 'function') {
       const originalCookie = res.cookie.bind(res);
       res.cookie = (name, value, cookieOptions) => {
@@ -326,10 +362,26 @@ export function useCache(app: Axiomify, options: CacheOptions = {}): CacheApi {
     if (typeof res.header === 'function') {
       const originalHeader = res.header.bind(res);
       res.header = (name: string, value: any) => {
-        if (typeof name === 'string' && name.toLowerCase() === 'set-cookie') {
-          sawSetCookie = true;
+        if (typeof name === 'string') {
+          const lower = name.toLowerCase();
+          if (lower === 'set-cookie') {
+            sawSetCookie = true;
+          } else if (!NON_CACHEABLE_HEADERS.has(lower) && value !== undefined) {
+            capturedHeaders[lower] = Array.isArray(value)
+              ? value.join(', ')
+              : String(value);
+          }
         }
         return originalHeader(name, value);
+      };
+    }
+    if (typeof res.removeHeader === 'function') {
+      const originalRemoveHeader = res.removeHeader.bind(res);
+      res.removeHeader = (name: string) => {
+        if (typeof name === 'string') {
+          delete capturedHeaders[name.toLowerCase()];
+        }
+        return originalRemoveHeader(name);
       };
     }
 
@@ -430,15 +482,27 @@ export function useCache(app: Axiomify, options: CacheOptions = {}): CacheApi {
         const marker = (req.state as Record<string, unknown>)?.[
           CACHE_STATE_KEY
         ] as CachedMarker | undefined;
+        const varyHeaderNames = new Set<string>(marker?.varyHeaders ?? []);
+        const responseVary = getHeaderCaseInsensitive('vary');
+        if (responseVary) {
+          for (const part of responseVary.split(',')) {
+            const trimmed = part.trim().toLowerCase();
+            if (trimmed && trimmed !== '*') varyHeaderNames.add(trimmed);
+          }
+        }
         let vary: Record<string, string> | undefined;
-        if (marker?.varyHeaders?.length) {
+        if (varyHeaderNames.size > 0) {
           vary = {};
-          for (const name of marker.varyHeaders) {
+          for (const name of varyHeaderNames) {
             vary[name] = getRequestHeader(req, name) ?? '';
           }
         }
+        const isBinary = Buffer.isBuffer(body);
+        const headerKeys = Object.keys(capturedHeaders);
         const entry: CacheEntry = {
-          payload: typeof body === 'string' ? body : body.toString('utf8'),
+          payload: isBinary ? body.toString('base64') : (body as string),
+          ...(isBinary ? { isBinary: true } : {}),
+          ...(headerKeys.length > 0 ? { headers: capturedHeaders } : {}),
           statusCode: status,
           contentType,
           etag,
@@ -453,7 +517,7 @@ export function useCache(app: Axiomify, options: CacheOptions = {}): CacheApi {
           store.set(key, entry, freshness.ttl + freshness.swr),
         ).catch(() => {});
       }
-      if (refreshing) releaseRefresh(key);
+      releaseRefreshOnce();
     };
 
     res.send = <T>(data: T, message?: string): void => {
@@ -499,7 +563,10 @@ export function useCache(app: Axiomify, options: CacheOptions = {}): CacheApi {
     };
 
     res.sendRaw = (payload: unknown, contentType?: string): void => {
-      if (res.headersSent) return;
+      if (res.headersSent) {
+        releaseRefreshOnce();
+        return;
+      }
       const body =
         typeof payload === 'string' || Buffer.isBuffer(payload)
           ? payload
@@ -508,7 +575,26 @@ export function useCache(app: Axiomify, options: CacheOptions = {}): CacheApi {
         originalSendRaw(req.method === 'HEAD' ? '' : payload, contentType),
       );
     };
+
+    res.stream = (readable, contentType) => {
+      releaseRefreshOnce();
+      return originalStream(readable, contentType);
+    };
   };
+
+  app.addHook('onError', (_err, req) => {
+    const release = (req.state as Record<string, unknown>)?.[
+      '@axiomify/cache:refreshRelease'
+    ];
+    if (typeof release === 'function') release();
+  });
+
+  app.addHook('onClose', (req) => {
+    const release = (req.state as Record<string, unknown>)?.[
+      '@axiomify/cache:refreshRelease'
+    ];
+    if (typeof release === 'function') release();
+  });
 
   app.addHook('onRequest', async (req, res) => {
     const method = req.method;

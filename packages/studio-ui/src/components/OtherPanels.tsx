@@ -20,6 +20,8 @@ import {
   Home,
   Layers,
   Map as MapIcon,
+  PanelLeftClose,
+  PanelLeftOpen,
   Radio,
   Send,
   Shield,
@@ -2929,6 +2931,7 @@ export const MiddlewaresPanel: React.FC<{
   const [selectedMiddleware, setSelectedMiddleware] = useState<string>(
     middlewares[0]?.name || '',
   );
+  const [middlewaresCollapsed, setMiddlewaresCollapsed] = useState(false);
 
   const activeMiddleware =
     middlewares.find((m) => m.name === selectedMiddleware) || middlewares[0];
@@ -2973,32 +2976,76 @@ export const MiddlewaresPanel: React.FC<{
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: '320px 1fr',
+            gridTemplateColumns: middlewaresCollapsed
+              ? '28px 1fr'
+              : '320px 1fr',
             gap: '24px',
             minHeight: '500px',
             height: 'auto',
             textAlign: 'left',
           }}
         >
+          {/* Collapsed Rail for Middlewares */}
+          {middlewaresCollapsed && (
+            <div
+              role="button"
+              tabIndex={0}
+              className="collapsed-section-rail left"
+              style={{ borderRadius: 'var(--radius-md)' }}
+              onClick={() => setMiddlewaresCollapsed(false)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ')
+                  setMiddlewaresCollapsed(false);
+              }}
+              title="Click to expand Middlewares list"
+            >
+              <PanelLeftOpen size={14} />
+              <span className="rail-label">
+                Middlewares ({middlewares.length})
+              </span>
+            </div>
+          )}
+
           <div
             style={{
               background: 'var(--bg-secondary)',
               border: '1px solid var(--border)',
               borderRadius: 'var(--radius-md)',
               padding: '16px',
-              display: 'flex',
+              display: middlewaresCollapsed ? 'none' : 'flex',
               flexDirection: 'column',
               gap: '12px',
             }}
           >
             <div
               style={{
-                fontSize: '12px',
-                fontWeight: 700,
-                color: 'var(--text-muted)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
               }}
             >
-              Registered Middlewares
+              <div
+                style={{
+                  fontSize: '12px',
+                  fontWeight: 700,
+                  color: 'var(--text-muted)',
+                }}
+              >
+                Registered Middlewares ({middlewares.length})
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{
+                  padding: '3px 5px',
+                  color: 'var(--text-muted)',
+                  height: 'auto',
+                }}
+                onClick={() => setMiddlewaresCollapsed(true)}
+                title="Collapse Middlewares list"
+              >
+                <PanelLeftClose size={13} />
+              </button>
             </div>
             <div
               style={{
@@ -3072,6 +3119,27 @@ export const MiddlewaresPanel: React.FC<{
               gap: '20px',
             }}
           >
+            {middlewaresCollapsed && (
+              <div>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{
+                    padding: '4px 8px',
+                    fontSize: '11px',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '5px',
+                    color: 'var(--text-secondary)',
+                  }}
+                  onClick={() => setMiddlewaresCollapsed(false)}
+                  title="Expand Middlewares list"
+                >
+                  <PanelLeftOpen size={13} style={{ color: 'var(--accent)' }} />
+                  <span style={{ fontWeight: 500 }}>Middlewares</span>
+                </button>
+              </div>
+            )}
             {activeMiddleware ? (
               <>
                 <div

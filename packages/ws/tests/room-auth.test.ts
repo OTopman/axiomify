@@ -104,7 +104,11 @@ describe.skipIf(!uwsSupported)('@axiomify/ws - Room Authorization', () => {
     await setupApp({});
     const ws = await connectWs(PORT, '/ws');
     const res = await sendAction(ws, { action: 'join', room: 'room-1' });
-    expect(res).toEqual({ error: 'Unauthorized', code: 'ROOM_JOIN_FORBIDDEN' });
+    expect(res).toEqual({
+      event: 'error',
+      message: 'Unauthorized',
+      code: 'ROOM_JOIN_FORBIDDEN',
+    });
     await closeWs(ws);
   });
 
@@ -121,7 +125,8 @@ describe.skipIf(!uwsSupported)('@axiomify/ws - Room Authorization', () => {
     // private-1 does not match and should fail
     const res2 = await sendAction(ws, { action: 'join', room: 'private-1' });
     expect(res2).toEqual({
-      error: 'Unauthorized',
+      event: 'error',
+      message: 'Unauthorized',
       code: 'ROOM_JOIN_FORBIDDEN',
     });
 
@@ -141,7 +146,8 @@ describe.skipIf(!uwsSupported)('@axiomify/ws - Room Authorization', () => {
 
     const res2 = await sendAction(ws, { action: 'join', room: 'denied-room' });
     expect(res2).toEqual({
-      error: 'Unauthorized',
+      event: 'error',
+      message: 'Unauthorized',
       code: 'ROOM_JOIN_FORBIDDEN',
     });
 
@@ -162,7 +168,8 @@ describe.skipIf(!uwsSupported)('@axiomify/ws - Room Authorization', () => {
 
     const res2 = await sendAction(ws, { action: 'join', room: 'async-fail' });
     expect(res2).toEqual({
-      error: 'Unauthorized',
+      event: 'error',
+      message: 'Unauthorized',
       code: 'ROOM_JOIN_FORBIDDEN',
     });
 
@@ -178,7 +185,11 @@ describe.skipIf(!uwsSupported)('@axiomify/ws - Room Authorization', () => {
     const ws = await connectWs(PORT, '/ws');
 
     const res = await sendAction(ws, { action: 'join', room: 'any-room' });
-    expect(res).toEqual({ error: 'Unauthorized', code: 'ROOM_JOIN_FORBIDDEN' });
+    expect(res).toEqual({
+      event: 'error',
+      message: 'Unauthorized',
+      code: 'ROOM_JOIN_FORBIDDEN',
+    });
 
     await closeWs(ws);
   });

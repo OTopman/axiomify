@@ -2,14 +2,21 @@
  * Dart Client Emitter.
  * Emits HTTP client methods using the `dio` package and exposes Riverpod providers.
  */
-import type { IRSchema, IREndpoint, IRTypeRef } from '../../../ir/types';
+import type { IREndpoint, IRSchema, IRTypeRef } from '../../../ir/types';
 import { Emitter } from '../../emitter';
+import {
+  assertSafeIdentifier,
+  escapeDartString,
+  toSafeCamelIdent,
+} from '../../sanitize';
 
 export class DartClientEmitter {
   constructor(
     private schema: IRSchema,
     private className: string = 'ApiClient',
-  ) {}
+  ) {
+    assertSafeIdentifier(className, 'className', 'general');
+  }
 
   emitAll(): string {
     const emitter = new Emitter('  ');
@@ -76,21 +83,24 @@ export class DartClientEmitter {
       `Future<${retType}> ${methodName}(${allArgs.length > 0 ? '{' + allArgs + '}' : ''}) async {`,
       `}`,
       () => {
-        const method = ep.method?.toUpperCase() || 'GET';
-        const pathTemplate = ep.path || '/';
+        const method =
+          (ep.method?.toUpperCase() || 'GET').replace(/[^A-Z]/g, '') || 'GET';
+        const pathTemplate = escapeDartString(ep.path || '/');
 
         let pathExpr = pathTemplate;
         for (const p of ep.pathParams) {
           pathExpr = pathExpr.replace(
             `{${p.name}}`,
-            `\$${this.toCamelCase(p.name)}`,
+            `\${Uri.encodeComponent(${this.toCamelCase(p.name)}.toString())}`,
           );
         }
 
         if (ep.queryParams.length > 0) {
           emitter.line(`final queryParameters = <String, dynamic>{`);
           for (const q of ep.queryParams) {
-            emitter.line(`  '${q.name}': ${this.toCamelCase(q.name)},`);
+            emitter.line(
+              `  '${escapeDartString(q.name)}': ${this.toCamelCase(q.name)},`,
+            );
           }
           emitter.line(`};`);
         }
@@ -158,8 +168,6 @@ export class DartClientEmitter {
   }
 
   private toCamelCase(str: string): string {
-    return str
-      .replace(/_([a-z])/g, (_, c) => c.toUpperCase())
-      .replace(/^[A-Z]/, (c) => c.toLowerCase());
+    return toSafeCamelIdent(str);
   }
 }

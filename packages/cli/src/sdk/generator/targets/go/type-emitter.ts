@@ -2,16 +2,23 @@
  * Go Type Emitter.
  * Emits Go structs with JSON tags, and custom Marshal/Unmarshal for unions.
  */
-import type { IRSchema, IRType, IRTypeRef } from '../../../ir/types';
 import { TypeGraph } from '../../../ir/type-graph';
+import type { IRSchema, IRType, IRTypeRef } from '../../../ir/types';
 import { Emitter } from '../../emitter';
+import {
+  assertSafeIdentifier,
+  escapeDoubleQuoted,
+  toSafePascalIdent,
+} from '../../sanitize';
 
 export class GoTypeEmitter {
   constructor(
     private schema: IRSchema,
     private graph: TypeGraph,
     private pkgName: string,
-  ) {}
+  ) {
+    assertSafeIdentifier(pkgName, 'pkgName', 'general');
+  }
 
   emitAll(): string {
     const emitter = new Emitter('\t');
@@ -37,17 +44,22 @@ export class GoTypeEmitter {
   }
 
   private emitType(emitter: Emitter, type: IRType): void {
+    const typeId = assertSafeIdentifier(type.id, 'type', 'general');
     if (type.description) this.emitDoc(emitter, type.description);
 
     switch (type.kind) {
       case 'object':
-        emitter.block(`type ${type.id} struct {`, `}`, () => {
+        emitter.block(`type ${typeId} struct {`, `}`, () => {
           for (const field of type.fields) {
             if (field.description) this.emitDoc(emitter, field.description);
             const goType = this.renderTypeRef(field.type);
+            const safeJsonName = escapeDoubleQuoted(field.name).replace(
+              /`/g,
+              '',
+            );
             const tag = field.required
-              ? `\`json:"${field.name}"\``
-              : `\`json:"${field.name},omitempty"\``;
+              ? `\`json:"${safeJsonName}"\``
+              : `\`json:"${safeJsonName},omitempty"\``;
             emitter.line(`${this.capitalize(field.name)} ${goType} ${tag}`);
           }
           if (type.additionalProperties) {
@@ -60,12 +72,15 @@ export class GoTypeEmitter {
 
       case 'enum':
         const baseType = type.valueType === 'number' ? 'float64' : 'string';
-        emitter.line(`type ${type.id} ${baseType}`);
+        emitter.line(`type ${typeId} ${baseType}`);
         emitter.block(`const (`, `)`, () => {
           for (const v of type.values) {
-            const val = typeof v.value === 'string' ? `"${v.value}"` : v.value;
+            const val =
+              typeof v.value === 'string'
+                ? `"${escapeDoubleQuoted(v.value)}"`
+                : Number(v.value);
             emitter.line(
-              `${type.id}_${this.capitalize(v.name)} ${type.id} = ${val}`,
+              `${typeId}_${this.capitalize(v.name)} ${typeId} = ${val}`,
             );
           }
         });
@@ -73,13 +88,13 @@ export class GoTypeEmitter {
 
       case 'union':
         // Custom union struct in Go
-        emitter.block(`type ${type.id} struct {`, `}`, () => {
+        emitter.block(`type ${typeId} struct {`, `}`, () => {
           emitter.line(`Value interface{}`);
         });
         emitter.line();
         // Custom MarshalJSON
         emitter.block(
-          `func (u ${type.id}) MarshalJSON() ([]byte, error) {`,
+          `func (u ${typeId}) MarshalJSON() ([]byte, error) {`,
           `}`,
           () => {
             emitter.line(`return json.Marshal(u.Value)`);
@@ -88,7 +103,7 @@ export class GoTypeEmitter {
         emitter.line();
         // Custom UnmarshalJSON
         emitter.block(
-          `func (u *${type.id}) UnmarshalJSON(data []byte) error {`,
+          `func (u *${typeId}) UnmarshalJSON(data []byte) error {`,
           `}`,
           () => {
             for (let i = 0; i < type.members.length; i++) {
@@ -105,33 +120,33 @@ export class GoTypeEmitter {
               );
             }
             emitter.line(
-              `return errors.New("cannot unmarshal into any union member of ${type.id}")`,
+              `return errors.New("cannot unmarshal into any union member of ${typeId}")`,
             );
           },
         );
         break;
 
       case 'intersection':
-        emitter.line(`type ${type.id} map[string]interface{}`);
+        emitter.line(`type ${typeId} map[string]interface{}`);
         break;
 
       case 'array':
-        emitter.line(`type ${type.id} []${this.renderTypeRef(type.items)}`);
+        emitter.line(`type ${typeId} []${this.renderTypeRef(type.items)}`);
         break;
 
       case 'scalar':
-        emitter.line(`type ${type.id} ${this.renderScalar(type.scalar)}`);
+        emitter.line(`type ${typeId} ${this.renderScalar(type.scalar)}`);
         break;
 
       default:
-        emitter.line(`type ${type.id} interface{}`);
+        emitter.line(`type ${typeId} interface{}`);
         break;
     }
   }
 
   private renderTypeRef(ref: IRTypeRef): string {
     let t = 'interface{}';
-    if (ref.ref) t = ref.ref;
+    if (ref.ref) t = assertSafeIdentifier(ref.ref, 'type ref', 'general');
     else if (ref.inline) {
       if (ref.inline.kind === 'scalar')
         t = this.renderScalar(ref.inline.scalar);
@@ -169,10 +184,11 @@ export class GoTypeEmitter {
   }
 
   private capitalize(s: string): string {
-    return s.charAt(0).toUpperCase() + s.slice(1);
+    return toSafePascalIdent(s);
   }
 
   private emitDoc(emitter: Emitter, text: string): void {
-    for (const l of text.split('\n')) emitter.line(`// ${l}`);
+    for (const l of text.replace(/\r/g, '').split('\n'))
+      emitter.line(`// ${l}`);
   }
 }

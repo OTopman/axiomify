@@ -1,0 +1,2292 @@
+{
+  "meta": {
+    "timestamp": "2026-12-26T13:48:57.357Z",
+    "node": "v22.22.3",
+    "platform": "darwin",
+    "arch": "x64",
+    "cpuModel": "Intel(R) Core(TM) i7-8569U CPU @ 2.80GHz",
+    "cpuLogicalCores": 8,
+    "totalMemGB": 16,
+    "rounds": 3,
+    "connections": 64,
+    "workers": 2,
+    "warmupSec": 1,
+    "durationSec": 2,
+    "serverCooldownMs": 1200,
+    "roundCooldownMs": 8000
+  },
+  "results": [
+    {
+      "id": "raw-uws",
+      "label": "Raw uWebSockets.js",
+      "transport": "uWS (C++)",
+      "startupMsMedian": 358.1,
+      "startupMsRounds": [
+        141.8,
+        358.1,
+        380.5
+      ],
+      "idleMem": {
+        "rssMB": 45.48,
+        "heapUsedMB": 9.01
+      },
+      "peakMem": {
+        "rssMB": 103.93,
+        "heapUsedMB": 29.83
+      },
+      "scenarios": {
+        "ping_p1": {
+          "reqPerSecMedian": 27308,
+          "reqPerSecMin": 27172,
+          "reqPerSecMax": 66744,
+          "reqPerSecRounds": [
+            66744,
+            27308,
+            27172
+          ],
+          "latAvgMs": 1.86,
+          "latP50Ms": 1,
+          "latP97_5Ms": 5,
+          "latP99Ms": 8,
+          "latMaxMs": 35,
+          "throughputMBs": 3.88,
+          "totalOkCount": 242490,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "ping_p10": {
+          "reqPerSecMedian": 70648,
+          "reqPerSecMin": 70008,
+          "reqPerSecMax": 155648,
+          "reqPerSecRounds": [
+            155648,
+            70648,
+            70008
+          ],
+          "latAvgMs": 8.62,
+          "latP50Ms": 7,
+          "latP97_5Ms": 22,
+          "latP99Ms": 26,
+          "latMaxMs": 85,
+          "throughputMBs": 10.04,
+          "totalOkCount": 592608,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "params_query": {
+          "reqPerSecMedian": 28300,
+          "reqPerSecMin": 27484,
+          "reqPerSecMax": 65112,
+          "reqPerSecRounds": [
+            65112,
+            27484,
+            28300
+          ],
+          "latAvgMs": 1.79,
+          "latP50Ms": 1,
+          "latP97_5Ms": 5,
+          "latP99Ms": 7,
+          "latMaxMs": 70,
+          "throughputMBs": 5.4,
+          "totalOkCount": 241768,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_valid": {
+          "reqPerSecMedian": 19216,
+          "reqPerSecMin": 19216,
+          "reqPerSecMax": 43584,
+          "reqPerSecRounds": [
+            43584,
+            19216,
+            19216
+          ],
+          "latAvgMs": 2.8,
+          "latP50Ms": 2,
+          "latP97_5Ms": 6,
+          "latP99Ms": 8,
+          "latMaxMs": 32,
+          "throughputMBs": 5.92,
+          "totalOkCount": 164040,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_invalid": {
+          "reqPerSecMedian": 16982,
+          "reqPerSecMin": 16562,
+          "reqPerSecMax": 31028,
+          "reqPerSecRounds": [
+            31028,
+            16982,
+            16562
+          ],
+          "latAvgMs": 3.22,
+          "latP50Ms": 3,
+          "latP97_5Ms": 8,
+          "latP99Ms": 9,
+          "latMaxMs": 57,
+          "throughputMBs": 2.64,
+          "totalOkCount": 129152,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "protected": {
+          "reqPerSecMedian": 24176,
+          "reqPerSecMin": 23632,
+          "reqPerSecMax": 57152,
+          "reqPerSecRounds": [
+            57152,
+            23632,
+            24176
+          ],
+          "latAvgMs": 2.15,
+          "latP50Ms": 2,
+          "latP97_5Ms": 6,
+          "latP99Ms": 8,
+          "latMaxMs": 34,
+          "throughputMBs": 9.92,
+          "totalOkCount": 209917,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        }
+      },
+      "errors": []
+    },
+    {
+      "id": "raw-node-http",
+      "label": "Raw Node.js http",
+      "transport": "node:http",
+      "startupMsMedian": 344.5,
+      "startupMsRounds": [
+        182.4,
+        408.6,
+        344.5
+      ],
+      "idleMem": {
+        "rssMB": 56.27,
+        "heapUsedMB": 12.7
+      },
+      "peakMem": {
+        "rssMB": 128.93,
+        "heapUsedMB": 40.3
+      },
+      "scenarios": {
+        "ping_p1": {
+          "reqPerSecMedian": 13548,
+          "reqPerSecMin": 11352,
+          "reqPerSecMax": 29792,
+          "reqPerSecRounds": [
+            29792,
+            11352,
+            13548
+          ],
+          "latAvgMs": 4.2,
+          "latP50Ms": 4,
+          "latP97_5Ms": 9,
+          "latP99Ms": 11,
+          "latMaxMs": 56,
+          "throughputMBs": 2.56,
+          "totalOkCount": 109391,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "ping_p10": {
+          "reqPerSecMedian": 23248,
+          "reqPerSecMin": 22904,
+          "reqPerSecMax": 50656,
+          "reqPerSecRounds": [
+            50656,
+            22904,
+            23248
+          ],
+          "latAvgMs": 26.93,
+          "latP50Ms": 30,
+          "latP97_5Ms": 45,
+          "latP99Ms": 54,
+          "latMaxMs": 226,
+          "throughputMBs": 4.39,
+          "totalOkCount": 193589,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "params_query": {
+          "reqPerSecMedian": 12820,
+          "reqPerSecMin": 12548,
+          "reqPerSecMax": 27760,
+          "reqPerSecRounds": [
+            27760,
+            12548,
+            12820
+          ],
+          "latAvgMs": 4.57,
+          "latP50Ms": 4,
+          "latP97_5Ms": 9,
+          "latP99Ms": 11,
+          "latMaxMs": 44,
+          "throughputMBs": 3.04,
+          "totalOkCount": 106267,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_valid": {
+          "reqPerSecMedian": 9312,
+          "reqPerSecMin": 8980,
+          "reqPerSecMax": 20440,
+          "reqPerSecRounds": [
+            20440,
+            9312,
+            8980
+          ],
+          "latAvgMs": 6.4,
+          "latP50Ms": 6,
+          "latP97_5Ms": 12,
+          "latP99Ms": 13,
+          "latMaxMs": 32,
+          "throughputMBs": 3.29,
+          "totalOkCount": 77452,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_invalid": {
+          "reqPerSecMedian": 8567,
+          "reqPerSecMin": 8465,
+          "reqPerSecMax": 18832,
+          "reqPerSecRounds": [
+            18832,
+            8567,
+            8465
+          ],
+          "latAvgMs": 6.96,
+          "latP50Ms": 6,
+          "latP97_5Ms": 13,
+          "latP99Ms": 14,
+          "latMaxMs": 35,
+          "throughputMBs": 1.73,
+          "totalOkCount": 71735,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "protected": {
+          "reqPerSecMedian": 13064,
+          "reqPerSecMin": 12516,
+          "reqPerSecMax": 28256,
+          "reqPerSecRounds": [
+            28256,
+            12516,
+            13064
+          ],
+          "latAvgMs": 4.45,
+          "latP50Ms": 4,
+          "latP97_5Ms": 9,
+          "latP99Ms": 11,
+          "latMaxMs": 36,
+          "throughputMBs": 5.97,
+          "totalOkCount": 107667,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        }
+      },
+      "errors": []
+    },
+    {
+      "id": "axiomify-native-flat",
+      "label": "Axiomify Native (flat JSON)",
+      "transport": "uWS (C++)",
+      "startupMsMedian": 788.6,
+      "startupMsRounds": [
+        483.8,
+        891.1,
+        788.6
+      ],
+      "idleMem": {
+        "rssMB": 68.59,
+        "heapUsedMB": 16.83
+      },
+      "peakMem": {
+        "rssMB": 138.11,
+        "heapUsedMB": 41.75
+      },
+      "scenarios": {
+        "ping_p1": {
+          "reqPerSecMedian": 19336,
+          "reqPerSecMin": 19080,
+          "reqPerSecMax": 45712,
+          "reqPerSecRounds": [
+            45712,
+            19080,
+            19336
+          ],
+          "latAvgMs": 2.81,
+          "latP50Ms": 2,
+          "latP97_5Ms": 6,
+          "latP99Ms": 8,
+          "latMaxMs": 33,
+          "throughputMBs": 2.75,
+          "totalOkCount": 168281,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "ping_p10": {
+          "reqPerSecMedian": 45392,
+          "reqPerSecMin": 44448,
+          "reqPerSecMax": 98368,
+          "reqPerSecRounds": [
+            98368,
+            44448,
+            45392
+          ],
+          "latAvgMs": 13.6,
+          "latP50Ms": 13,
+          "latP97_5Ms": 24,
+          "latP99Ms": 36,
+          "latMaxMs": 91,
+          "throughputMBs": 6.45,
+          "totalOkCount": 376441,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "params_query": {
+          "reqPerSecMedian": 17858,
+          "reqPerSecMin": 16954,
+          "reqPerSecMax": 38240,
+          "reqPerSecRounds": [
+            38240,
+            17858,
+            16954
+          ],
+          "latAvgMs": 3.03,
+          "latP50Ms": 3,
+          "latP97_5Ms": 7,
+          "latP99Ms": 8,
+          "latMaxMs": 32,
+          "throughputMBs": 3.41,
+          "totalOkCount": 146094,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_valid": {
+          "reqPerSecMedian": 11656,
+          "reqPerSecMin": 11136,
+          "reqPerSecMax": 24312,
+          "reqPerSecRounds": [
+            24312,
+            11656,
+            11136
+          ],
+          "latAvgMs": 4.94,
+          "latP50Ms": 5,
+          "latP97_5Ms": 10,
+          "latP99Ms": 11,
+          "latMaxMs": 28,
+          "throughputMBs": 3.59,
+          "totalOkCount": 94196,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_invalid": {
+          "reqPerSecMedian": 7712,
+          "reqPerSecMin": 7498,
+          "reqPerSecMax": 13480,
+          "reqPerSecRounds": [
+            13480,
+            7498,
+            7712
+          ],
+          "latAvgMs": 7.79,
+          "latP50Ms": 7,
+          "latP97_5Ms": 13,
+          "latP99Ms": 16,
+          "latMaxMs": 34,
+          "throughputMBs": 2.41,
+          "totalOkCount": 57379,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "protected": {
+          "reqPerSecMedian": 15000,
+          "reqPerSecMin": 14740,
+          "reqPerSecMax": 33628,
+          "reqPerSecRounds": [
+            33628,
+            14740,
+            15000
+          ],
+          "latAvgMs": 3.75,
+          "latP50Ms": 3,
+          "latP97_5Ms": 8,
+          "latP99Ms": 10,
+          "latMaxMs": 43,
+          "throughputMBs": 6.15,
+          "totalOkCount": 126751,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        }
+      },
+      "errors": []
+    },
+    {
+      "id": "fastify",
+      "label": "Fastify 5 (AJV + fast-json)",
+      "transport": "node:http",
+      "startupMsMedian": 793.4,
+      "startupMsRounds": [
+        301.7,
+        793.4,
+        869.4
+      ],
+      "idleMem": {
+        "rssMB": 66.13,
+        "heapUsedMB": 19.61
+      },
+      "peakMem": {
+        "rssMB": 102.36,
+        "heapUsedMB": 25.57
+      },
+      "scenarios": {
+        "ping_p1": {
+          "reqPerSecMedian": 13748,
+          "reqPerSecMin": 13192,
+          "reqPerSecMax": 31400,
+          "reqPerSecRounds": [
+            31400,
+            13192,
+            13748
+          ],
+          "latAvgMs": 4.11,
+          "latP50Ms": 4,
+          "latP97_5Ms": 8,
+          "latP99Ms": 11,
+          "latMaxMs": 50,
+          "throughputMBs": 2.56,
+          "totalOkCount": 116675,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "ping_p10": {
+          "reqPerSecMedian": 22584,
+          "reqPerSecMin": 22496,
+          "reqPerSecMax": 36620,
+          "reqPerSecRounds": [
+            36620,
+            22496,
+            22584
+          ],
+          "latAvgMs": 27.74,
+          "latP50Ms": 30,
+          "latP97_5Ms": 49,
+          "latP99Ms": 59,
+          "latMaxMs": 196,
+          "throughputMBs": 4.2,
+          "totalOkCount": 163392,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "params_query": {
+          "reqPerSecMedian": 12708,
+          "reqPerSecMin": 12332,
+          "reqPerSecMax": 21720,
+          "reqPerSecRounds": [
+            21720,
+            12332,
+            12708
+          ],
+          "latAvgMs": 4.56,
+          "latP50Ms": 4,
+          "latP97_5Ms": 9,
+          "latP99Ms": 11,
+          "latMaxMs": 34,
+          "throughputMBs": 2.98,
+          "totalOkCount": 93506,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_valid": {
+          "reqPerSecMedian": 8481,
+          "reqPerSecMin": 8363,
+          "reqPerSecMax": 13852,
+          "reqPerSecRounds": [
+            13852,
+            8363,
+            8481
+          ],
+          "latAvgMs": 7.02,
+          "latP50Ms": 7,
+          "latP97_5Ms": 11,
+          "latP99Ms": 15,
+          "latMaxMs": 38,
+          "throughputMBs": 2.98,
+          "totalOkCount": 61390,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_invalid": {
+          "reqPerSecMedian": 7044,
+          "reqPerSecMin": 6968,
+          "reqPerSecMax": 14576,
+          "reqPerSecRounds": [
+            14576,
+            7044,
+            6968
+          ],
+          "latAvgMs": 8.59,
+          "latP50Ms": 8,
+          "latP97_5Ms": 16,
+          "latP99Ms": 18,
+          "latMaxMs": 44,
+          "throughputMBs": 2.08,
+          "totalOkCount": 57172,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "protected": {
+          "reqPerSecMedian": 12020,
+          "reqPerSecMin": 12020,
+          "reqPerSecMax": 24432,
+          "reqPerSecRounds": [
+            24432,
+            12020,
+            12020
+          ],
+          "latAvgMs": 4.79,
+          "latP50Ms": 4,
+          "latP97_5Ms": 9,
+          "latP99Ms": 11,
+          "latMaxMs": 45,
+          "throughputMBs": 5.46,
+          "totalOkCount": 96952,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        }
+      },
+      "errors": []
+    },
+    {
+      "id": "hyper-express",
+      "label": "HyperExpress 6",
+      "transport": "uWS (C++)",
+      "startupMsMedian": 399.8,
+      "startupMsRounds": [
+        270.4,
+        399.8,
+        452.8
+      ],
+      "idleMem": {
+        "rssMB": 49.55,
+        "heapUsedMB": 12.04
+      },
+      "peakMem": {
+        "rssMB": 114.31,
+        "heapUsedMB": 43.62
+      },
+      "scenarios": {
+        "ping_p1": {
+          "reqPerSecMedian": 28956,
+          "reqPerSecMin": 26888,
+          "reqPerSecMax": 59416,
+          "reqPerSecRounds": [
+            59416,
+            26888,
+            28956
+          ],
+          "latAvgMs": 1.73,
+          "latP50Ms": 1,
+          "latP97_5Ms": 5,
+          "latP99Ms": 7,
+          "latMaxMs": 35,
+          "throughputMBs": 3.64,
+          "totalOkCount": 230551,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "ping_p10": {
+          "reqPerSecMedian": 77832,
+          "reqPerSecMin": 76488,
+          "reqPerSecMax": 142960,
+          "reqPerSecRounds": [
+            142960,
+            76488,
+            77832
+          ],
+          "latAvgMs": 7.76,
+          "latP50Ms": 6,
+          "latP97_5Ms": 22,
+          "latP99Ms": 25,
+          "latMaxMs": 80,
+          "throughputMBs": 9.8,
+          "totalOkCount": 594602,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "params_query": {
+          "reqPerSecMedian": 25040,
+          "reqPerSecMin": 23928,
+          "reqPerSecMax": 39820,
+          "reqPerSecRounds": [
+            39820,
+            23928,
+            25040
+          ],
+          "latAvgMs": 2.03,
+          "latP50Ms": 2,
+          "latP97_5Ms": 5,
+          "latP99Ms": 7,
+          "latMaxMs": 65,
+          "throughputMBs": 4.37,
+          "totalOkCount": 177577,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_valid": {
+          "reqPerSecMedian": 15386,
+          "reqPerSecMin": 14744,
+          "reqPerSecMax": 22792,
+          "reqPerSecRounds": [
+            22792,
+            14744,
+            15386
+          ],
+          "latAvgMs": 3.64,
+          "latP50Ms": 3,
+          "latP97_5Ms": 7,
+          "latP99Ms": 9,
+          "latMaxMs": 34,
+          "throughputMBs": 4.49,
+          "totalOkCount": 105826,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_invalid": {
+          "reqPerSecMedian": 13732,
+          "reqPerSecMin": 13468,
+          "reqPerSecMax": 19928,
+          "reqPerSecRounds": [
+            19928,
+            13468,
+            13732
+          ],
+          "latAvgMs": 4.14,
+          "latP50Ms": 4,
+          "latP97_5Ms": 8,
+          "latP99Ms": 11,
+          "latMaxMs": 68,
+          "throughputMBs": 1.91,
+          "totalOkCount": 94268,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "protected": {
+          "reqPerSecMedian": 20534,
+          "reqPerSecMin": 19688,
+          "reqPerSecMax": 37584,
+          "reqPerSecRounds": [
+            37584,
+            19688,
+            20534
+          ],
+          "latAvgMs": 2.59,
+          "latP50Ms": 2,
+          "latP97_5Ms": 7,
+          "latP99Ms": 10,
+          "latMaxMs": 35,
+          "throughputMBs": 8.09,
+          "totalOkCount": 155573,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        }
+      },
+      "errors": []
+    },
+    {
+      "id": "polka",
+      "label": "Polka 0.5",
+      "transport": "node:http",
+      "startupMsMedian": 331.3,
+      "startupMsRounds": [
+        185.1,
+        331.3,
+        357.1
+      ],
+      "idleMem": {
+        "rssMB": 47.36,
+        "heapUsedMB": 9.26
+      },
+      "peakMem": {
+        "rssMB": 115.8,
+        "heapUsedMB": 34.06
+      },
+      "scenarios": {
+        "ping_p1": {
+          "reqPerSecMedian": 13168,
+          "reqPerSecMin": 12740,
+          "reqPerSecMax": 22080,
+          "reqPerSecRounds": [
+            22080,
+            12740,
+            13168
+          ],
+          "latAvgMs": 4.36,
+          "latP50Ms": 4,
+          "latP97_5Ms": 9,
+          "latP99Ms": 11,
+          "latMaxMs": 91,
+          "throughputMBs": 2.49,
+          "totalOkCount": 95971,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "ping_p10": {
+          "reqPerSecMedian": 22792,
+          "reqPerSecMin": 22472,
+          "reqPerSecMax": 43344,
+          "reqPerSecRounds": [
+            43344,
+            22792,
+            22472
+          ],
+          "latAvgMs": 27.47,
+          "latP50Ms": 30,
+          "latP97_5Ms": 47,
+          "latP99Ms": 62,
+          "latMaxMs": 254,
+          "throughputMBs": 4.31,
+          "totalOkCount": 177232,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "params_query": {
+          "reqPerSecMedian": 11964,
+          "reqPerSecMin": 11840,
+          "reqPerSecMax": 23576,
+          "reqPerSecRounds": [
+            23576,
+            11964,
+            11840
+          ],
+          "latAvgMs": 4.82,
+          "latP50Ms": 4,
+          "latP97_5Ms": 9,
+          "latP99Ms": 11,
+          "latMaxMs": 34,
+          "throughputMBs": 2.84,
+          "totalOkCount": 94746,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_valid": {
+          "reqPerSecMedian": 8984,
+          "reqPerSecMin": 7474,
+          "reqPerSecMax": 18024,
+          "reqPerSecRounds": [
+            18024,
+            7474,
+            8984
+          ],
+          "latAvgMs": 6.68,
+          "latP50Ms": 6,
+          "latP97_5Ms": 12,
+          "latP99Ms": 14,
+          "latMaxMs": 41,
+          "throughputMBs": 3.18,
+          "totalOkCount": 68964,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_invalid": {
+          "reqPerSecMedian": 8339,
+          "reqPerSecMin": 8109,
+          "reqPerSecMax": 17688,
+          "reqPerSecRounds": [
+            17688,
+            8339,
+            8109
+          ],
+          "latAvgMs": 7.17,
+          "latP50Ms": 7,
+          "latP97_5Ms": 13,
+          "latP99Ms": 15,
+          "latMaxMs": 43,
+          "throughputMBs": 1.69,
+          "totalOkCount": 68257,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "protected": {
+          "reqPerSecMedian": 12496,
+          "reqPerSecMin": 12184,
+          "reqPerSecMax": 27032,
+          "reqPerSecRounds": [
+            27032,
+            12496,
+            12184
+          ],
+          "latAvgMs": 4.67,
+          "latP50Ms": 4,
+          "latP97_5Ms": 9,
+          "latP99Ms": 11,
+          "latMaxMs": 40,
+          "throughputMBs": 5.71,
+          "totalOkCount": 103422,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        }
+      },
+      "errors": []
+    },
+    {
+      "id": "axiomify-native",
+      "label": "Axiomify Native (default envelope)",
+      "transport": "uWS (C++)",
+      "startupMsMedian": 590.2,
+      "startupMsRounds": [
+        324.4,
+        590.2,
+        856.6
+      ],
+      "idleMem": {
+        "rssMB": 68.86,
+        "heapUsedMB": 16.77
+      },
+      "peakMem": {
+        "rssMB": 138.76,
+        "heapUsedMB": 40.1
+      },
+      "scenarios": {
+        "ping_p1": {
+          "reqPerSecMedian": 19512,
+          "reqPerSecMin": 19018,
+          "reqPerSecMax": 45152,
+          "reqPerSecRounds": [
+            45152,
+            19018,
+            19512
+          ],
+          "latAvgMs": 2.79,
+          "latP50Ms": 2,
+          "latP97_5Ms": 6,
+          "latP99Ms": 8,
+          "latMaxMs": 42,
+          "throughputMBs": 3.91,
+          "totalOkCount": 167361,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "ping_p10": {
+          "reqPerSecMedian": 45472,
+          "reqPerSecMin": 42992,
+          "reqPerSecMax": 90016,
+          "reqPerSecRounds": [
+            90016,
+            42992,
+            45472
+          ],
+          "latAvgMs": 13.57,
+          "latP50Ms": 13,
+          "latP97_5Ms": 24,
+          "latP99Ms": 30,
+          "latMaxMs": 71,
+          "throughputMBs": 9.11,
+          "totalOkCount": 356940,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "params_query": {
+          "reqPerSecMedian": 17430,
+          "reqPerSecMin": 17402,
+          "reqPerSecMax": 34612,
+          "reqPerSecRounds": [
+            34612,
+            17402,
+            17430
+          ],
+          "latAvgMs": 3.13,
+          "latP50Ms": 3,
+          "latP97_5Ms": 7,
+          "latP99Ms": 9,
+          "latMaxMs": 31,
+          "throughputMBs": 4.35,
+          "totalOkCount": 138870,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_valid": {
+          "reqPerSecMedian": 11068,
+          "reqPerSecMin": 10852,
+          "reqPerSecMax": 22064,
+          "reqPerSecRounds": [
+            22064,
+            11068,
+            10852
+          ],
+          "latAvgMs": 5.26,
+          "latP50Ms": 5,
+          "latP97_5Ms": 10,
+          "latP99Ms": 13,
+          "latMaxMs": 33,
+          "throughputMBs": 4.05,
+          "totalOkCount": 87963,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_invalid": {
+          "reqPerSecMedian": 7578,
+          "reqPerSecMin": 7452,
+          "reqPerSecMax": 15820,
+          "reqPerSecRounds": [
+            15820,
+            7578,
+            7452
+          ],
+          "latAvgMs": 7.91,
+          "latP50Ms": 7,
+          "latP97_5Ms": 14,
+          "latP99Ms": 17,
+          "latMaxMs": 35,
+          "throughputMBs": 4.24,
+          "totalOkCount": 61699,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "protected": {
+          "reqPerSecMedian": 14680,
+          "reqPerSecMin": 14484,
+          "reqPerSecMax": 32804,
+          "reqPerSecRounds": [
+            32804,
+            14680,
+            14484
+          ],
+          "latAvgMs": 3.83,
+          "latP50Ms": 3,
+          "latP97_5Ms": 8,
+          "latP99Ms": 10,
+          "latMaxMs": 41,
+          "throughputMBs": 6.87,
+          "totalOkCount": 123928,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        }
+      },
+      "errors": []
+    },
+    {
+      "id": "hono",
+      "label": "Hono 4 (@hono/node-server)",
+      "transport": "node:http",
+      "startupMsMedian": 386.1,
+      "startupMsRounds": [
+        215.8,
+        386.1,
+        446
+      ],
+      "idleMem": {
+        "rssMB": 55.66,
+        "heapUsedMB": 12.78
+      },
+      "peakMem": {
+        "rssMB": 190.88,
+        "heapUsedMB": 67.65
+      },
+      "scenarios": {
+        "ping_p1": {
+          "reqPerSecMedian": 11492,
+          "reqPerSecMin": 11348,
+          "reqPerSecMax": 24376,
+          "reqPerSecRounds": [
+            24376,
+            11348,
+            11492
+          ],
+          "latAvgMs": 5.04,
+          "latP50Ms": 5,
+          "latP97_5Ms": 10,
+          "latP99Ms": 11,
+          "latMaxMs": 30,
+          "throughputMBs": 1.96,
+          "totalOkCount": 94433,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "ping_p10": {
+          "reqPerSecMedian": 19208,
+          "reqPerSecMin": 18066,
+          "reqPerSecMax": 38176,
+          "reqPerSecRounds": [
+            38176,
+            18066,
+            19208
+          ],
+          "latAvgMs": 32.63,
+          "latP50Ms": 30,
+          "latP97_5Ms": 48,
+          "latP99Ms": 62,
+          "latMaxMs": 839,
+          "throughputMBs": 3.28,
+          "totalOkCount": 150919,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "params_query": {
+          "reqPerSecMedian": 10808,
+          "reqPerSecMin": 10788,
+          "reqPerSecMax": 19408,
+          "reqPerSecRounds": [
+            19408,
+            10788,
+            10808
+          ],
+          "latAvgMs": 5.48,
+          "latP50Ms": 5,
+          "latP97_5Ms": 10,
+          "latP99Ms": 12,
+          "latMaxMs": 33,
+          "throughputMBs": 2.37,
+          "totalOkCount": 82010,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_valid": {
+          "reqPerSecMedian": 4138,
+          "reqPerSecMin": 4099,
+          "reqPerSecMax": 8403,
+          "reqPerSecRounds": [
+            8403,
+            4099,
+            4138
+          ],
+          "latAvgMs": 14.93,
+          "latP50Ms": 14,
+          "latP97_5Ms": 24,
+          "latP99Ms": 30,
+          "latMaxMs": 194,
+          "throughputMBs": 1.39,
+          "totalOkCount": 33270,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_invalid": {
+          "reqPerSecMedian": 4592,
+          "reqPerSecMin": 4586,
+          "reqPerSecMax": 9108,
+          "reqPerSecRounds": [
+            9108,
+            4586,
+            4592
+          ],
+          "latAvgMs": 13.42,
+          "latP50Ms": 13,
+          "latP97_5Ms": 20,
+          "latP99Ms": 26,
+          "latMaxMs": 123,
+          "throughputMBs": 0.84,
+          "totalOkCount": 36563,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "protected": {
+          "reqPerSecMedian": 8728,
+          "reqPerSecMin": 8231,
+          "reqPerSecMax": 18448,
+          "reqPerSecRounds": [
+            18448,
+            8728,
+            8231
+          ],
+          "latAvgMs": 6.81,
+          "latP50Ms": 6,
+          "latP97_5Ms": 13,
+          "latP99Ms": 14,
+          "latMaxMs": 39,
+          "throughputMBs": 3.83,
+          "totalOkCount": 70808,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        }
+      },
+      "errors": []
+    },
+    {
+      "id": "axiomify-native-helmet",
+      "label": "Axiomify Native (+Helmet+ReqId)",
+      "transport": "uWS (C++)",
+      "startupMsMedian": 648.1,
+      "startupMsRounds": [
+        491.8,
+        648.1,
+        776
+      ],
+      "idleMem": {
+        "rssMB": 68.92,
+        "heapUsedMB": 16.87
+      },
+      "peakMem": {
+        "rssMB": 129.24,
+        "heapUsedMB": 42.01
+      },
+      "scenarios": {
+        "ping_p1": {
+          "reqPerSecMedian": 9688,
+          "reqPerSecMin": 8601,
+          "reqPerSecMax": 20848,
+          "reqPerSecRounds": [
+            20848,
+            8601,
+            9688
+          ],
+          "latAvgMs": 6.11,
+          "latP50Ms": 6,
+          "latP97_5Ms": 12,
+          "latP99Ms": 13,
+          "latMaxMs": 105,
+          "throughputMBs": 7.17,
+          "totalOkCount": 78282,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "ping_p10": {
+          "reqPerSecMedian": 13976,
+          "reqPerSecMin": 13524,
+          "reqPerSecMax": 28312,
+          "reqPerSecRounds": [
+            28312,
+            13524,
+            13976
+          ],
+          "latAvgMs": 44.9,
+          "latP50Ms": 49,
+          "latP97_5Ms": 53,
+          "latP99Ms": 68,
+          "latMaxMs": 80,
+          "throughputMBs": 10.35,
+          "totalOkCount": 111634,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "params_query": {
+          "reqPerSecMedian": 9044,
+          "reqPerSecMin": 8609,
+          "reqPerSecMax": 16350,
+          "reqPerSecRounds": [
+            16350,
+            8609,
+            9044
+          ],
+          "latAvgMs": 6.63,
+          "latP50Ms": 6,
+          "latP97_5Ms": 13,
+          "latP99Ms": 14,
+          "latMaxMs": 35,
+          "throughputMBs": 7.14,
+          "totalOkCount": 67991,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_valid": {
+          "reqPerSecMedian": 6886,
+          "reqPerSecMin": 6662,
+          "reqPerSecMax": 11888,
+          "reqPerSecRounds": [
+            11888,
+            6662,
+            6886
+          ],
+          "latAvgMs": 8.81,
+          "latP50Ms": 8,
+          "latP97_5Ms": 16,
+          "latP99Ms": 18,
+          "latMaxMs": 41,
+          "throughputMBs": 6.24,
+          "totalOkCount": 50867,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_invalid": {
+          "reqPerSecMedian": 5514,
+          "reqPerSecMin": 5466,
+          "reqPerSecMax": 9396,
+          "reqPerSecRounds": [
+            9396,
+            5466,
+            5514
+          ],
+          "latAvgMs": 11.07,
+          "latP50Ms": 11,
+          "latP97_5Ms": 14,
+          "latP99Ms": 22,
+          "latMaxMs": 38,
+          "throughputMBs": 5.02,
+          "totalOkCount": 40752,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "protected": {
+          "reqPerSecMedian": 9708,
+          "reqPerSecMin": 9288,
+          "reqPerSecMax": 18520,
+          "reqPerSecRounds": [
+            18520,
+            9288,
+            9708
+          ],
+          "latAvgMs": 6.08,
+          "latP50Ms": 6,
+          "latP97_5Ms": 12,
+          "latP99Ms": 13,
+          "latMaxMs": 36,
+          "throughputMBs": 7.2,
+          "totalOkCount": 75032,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        }
+      },
+      "errors": []
+    },
+    {
+      "id": "fastify-helmet",
+      "label": "Fastify 5 (+@fastify/helmet+ReqId)",
+      "transport": "node:http",
+      "startupMsMedian": 794.6,
+      "startupMsRounds": [
+        480.5,
+        794.6,
+        871.7
+      ],
+      "idleMem": {
+        "rssMB": 66.68,
+        "heapUsedMB": 20.07
+      },
+      "peakMem": {
+        "rssMB": 170.64,
+        "heapUsedMB": 68.46
+      },
+      "scenarios": {
+        "ping_p1": {
+          "reqPerSecMedian": 7911,
+          "reqPerSecMin": 7681,
+          "reqPerSecMax": 17672,
+          "reqPerSecRounds": [
+            17672,
+            7681,
+            7911
+          ],
+          "latAvgMs": 7.58,
+          "latP50Ms": 7,
+          "latP97_5Ms": 14,
+          "latP99Ms": 17,
+          "latMaxMs": 39,
+          "throughputMBs": 6.65,
+          "totalOkCount": 66514,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "ping_p10": {
+          "reqPerSecMedian": 12904,
+          "reqPerSecMin": 12800,
+          "reqPerSecMax": 27480,
+          "reqPerSecRounds": [
+            27480,
+            12800,
+            12904
+          ],
+          "latAvgMs": 48.68,
+          "latP50Ms": 50,
+          "latP97_5Ms": 79,
+          "latP99Ms": 106,
+          "latMaxMs": 707,
+          "throughputMBs": 10.85,
+          "totalOkCount": 106377,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "params_query": {
+          "reqPerSecMedian": 7840,
+          "reqPerSecMin": 7710,
+          "reqPerSecMax": 16136,
+          "reqPerSecRounds": [
+            16136,
+            7710,
+            7840
+          ],
+          "latAvgMs": 7.66,
+          "latP50Ms": 7,
+          "latP97_5Ms": 14,
+          "latP99Ms": 17,
+          "latMaxMs": 35,
+          "throughputMBs": 6.98,
+          "totalOkCount": 63368,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_valid": {
+          "reqPerSecMedian": 5900,
+          "reqPerSecMin": 5770,
+          "reqPerSecMax": 10808,
+          "reqPerSecRounds": [
+            10808,
+            5770,
+            5900
+          ],
+          "latAvgMs": 10.34,
+          "latP50Ms": 10,
+          "latP97_5Ms": 16,
+          "latP99Ms": 21,
+          "latMaxMs": 114,
+          "throughputMBs": 5.94,
+          "totalOkCount": 44951,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_invalid": {
+          "reqPerSecMedian": 5224,
+          "reqPerSecMin": 5206,
+          "reqPerSecMax": 9400,
+          "reqPerSecRounds": [
+            9400,
+            5224,
+            5206
+          ],
+          "latAvgMs": 11.75,
+          "latP50Ms": 11,
+          "latP97_5Ms": 19,
+          "latP99Ms": 23,
+          "latMaxMs": 177,
+          "throughputMBs": 4.96,
+          "totalOkCount": 39656,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "protected": {
+          "reqPerSecMedian": 8055,
+          "reqPerSecMin": 7573,
+          "reqPerSecMax": 16482,
+          "reqPerSecRounds": [
+            16482,
+            8055,
+            7573
+          ],
+          "latAvgMs": 7.44,
+          "latP50Ms": 7,
+          "latP97_5Ms": 14,
+          "latP99Ms": 16,
+          "latMaxMs": 43,
+          "throughputMBs": 6.79,
+          "totalOkCount": 64219,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        }
+      },
+      "errors": []
+    },
+    {
+      "id": "axiomify-native-hardened",
+      "label": "Axiomify Native (+Helmet+Sec+ReqId)",
+      "transport": "uWS (C++)",
+      "startupMsMedian": 619.8,
+      "startupMsRounds": [
+        314.3,
+        890.2,
+        619.8
+      ],
+      "idleMem": {
+        "rssMB": 68.55,
+        "heapUsedMB": 16.93
+      },
+      "peakMem": {
+        "rssMB": 124.46,
+        "heapUsedMB": 41.51
+      },
+      "scenarios": {
+        "ping_p1": {
+          "reqPerSecMedian": 8772,
+          "reqPerSecMin": 8557,
+          "reqPerSecMax": 19032,
+          "reqPerSecRounds": [
+            19032,
+            8557,
+            8772
+          ],
+          "latAvgMs": 6.82,
+          "latP50Ms": 6,
+          "latP97_5Ms": 13,
+          "latP99Ms": 15,
+          "latMaxMs": 53,
+          "throughputMBs": 6.49,
+          "totalOkCount": 72723,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "ping_p10": {
+          "reqPerSecMedian": 12604,
+          "reqPerSecMin": 12500,
+          "reqPerSecMax": 24424,
+          "reqPerSecRounds": [
+            24424,
+            12500,
+            12604
+          ],
+          "latAvgMs": 49.82,
+          "latP50Ms": 54,
+          "latP97_5Ms": 61,
+          "latP99Ms": 70,
+          "latMaxMs": 99,
+          "throughputMBs": 9.34,
+          "totalOkCount": 99046,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "params_query": {
+          "reqPerSecMedian": 7328,
+          "reqPerSecMin": 7302,
+          "reqPerSecMax": 10112,
+          "reqPerSecRounds": [
+            10112,
+            7302,
+            7328
+          ],
+          "latAvgMs": 8.23,
+          "latP50Ms": 8,
+          "latP97_5Ms": 16,
+          "latP99Ms": 17,
+          "latMaxMs": 38,
+          "throughputMBs": 5.79,
+          "totalOkCount": 49476,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_valid": {
+          "reqPerSecMedian": 5948,
+          "reqPerSecMin": 5848,
+          "reqPerSecMax": 9360,
+          "reqPerSecRounds": [
+            9360,
+            5848,
+            5948
+          ],
+          "latAvgMs": 10.25,
+          "latP50Ms": 10,
+          "latP97_5Ms": 17,
+          "latP99Ms": 21,
+          "latMaxMs": 40,
+          "throughputMBs": 5.39,
+          "totalOkCount": 42310,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_invalid": {
+          "reqPerSecMedian": 4998,
+          "reqPerSecMin": 4992,
+          "reqPerSecMax": 8700,
+          "reqPerSecRounds": [
+            8700,
+            4992,
+            4998
+          ],
+          "latAvgMs": 12.29,
+          "latP50Ms": 12,
+          "latP97_5Ms": 18,
+          "latP99Ms": 25,
+          "latMaxMs": 47,
+          "throughputMBs": 4.55,
+          "totalOkCount": 37383,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "protected": {
+          "reqPerSecMedian": 8732,
+          "reqPerSecMin": 8589,
+          "reqPerSecMax": 16610,
+          "reqPerSecRounds": [
+            16610,
+            8732,
+            8589
+          ],
+          "latAvgMs": 6.84,
+          "latP50Ms": 6,
+          "latP97_5Ms": 13,
+          "latP99Ms": 14,
+          "latMaxMs": 43,
+          "throughputMBs": 6.48,
+          "totalOkCount": 67862,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        }
+      },
+      "errors": []
+    },
+    {
+      "id": "koa",
+      "label": "Koa 2 (@koa/router)",
+      "transport": "node:http",
+      "startupMsMedian": 556.7,
+      "startupMsRounds": [
+        503.5,
+        556.7,
+        590.3
+      ],
+      "idleMem": {
+        "rssMB": 53.93,
+        "heapUsedMB": 13.44
+      },
+      "peakMem": {
+        "rssMB": 118.99,
+        "heapUsedMB": 44.76
+      },
+      "scenarios": {
+        "ping_p1": {
+          "reqPerSecMedian": 8871,
+          "reqPerSecMin": 8661,
+          "reqPerSecMax": 20704,
+          "reqPerSecRounds": [
+            20704,
+            8661,
+            8871
+          ],
+          "latAvgMs": 6.74,
+          "latP50Ms": 6,
+          "latP97_5Ms": 13,
+          "latP99Ms": 16,
+          "latMaxMs": 43,
+          "throughputMBs": 1.64,
+          "totalOkCount": 76475,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "ping_p10": {
+          "reqPerSecMedian": 16214,
+          "reqPerSecMin": 14480,
+          "reqPerSecMax": 35840,
+          "reqPerSecRounds": [
+            35840,
+            14480,
+            16214
+          ],
+          "latAvgMs": 38.71,
+          "latP50Ms": 39,
+          "latP97_5Ms": 57,
+          "latP99Ms": 62,
+          "latMaxMs": 660,
+          "throughputMBs": 3,
+          "totalOkCount": 133074,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "params_query": {
+          "reqPerSecMedian": 8820,
+          "reqPerSecMin": 7774,
+          "reqPerSecMax": 16382,
+          "reqPerSecRounds": [
+            16382,
+            8820,
+            7774
+          ],
+          "latAvgMs": 6.75,
+          "latP50Ms": 6,
+          "latP97_5Ms": 13,
+          "latP99Ms": 15,
+          "latMaxMs": 34,
+          "throughputMBs": 2.06,
+          "totalOkCount": 65949,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_valid": {
+          "reqPerSecMedian": 7106,
+          "reqPerSecMin": 6456,
+          "reqPerSecMax": 11588,
+          "reqPerSecRounds": [
+            11588,
+            6456,
+            7106
+          ],
+          "latAvgMs": 8.51,
+          "latP50Ms": 8,
+          "latP97_5Ms": 15,
+          "latP99Ms": 17,
+          "latMaxMs": 47,
+          "throughputMBs": 2.49,
+          "totalOkCount": 50297,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_invalid": {
+          "reqPerSecMedian": 6726,
+          "reqPerSecMin": 6658,
+          "reqPerSecMax": 11152,
+          "reqPerSecRounds": [
+            11152,
+            6726,
+            6658
+          ],
+          "latAvgMs": 9.02,
+          "latP50Ms": 8,
+          "latP97_5Ms": 15,
+          "latP99Ms": 18,
+          "latMaxMs": 93,
+          "throughputMBs": 1.33,
+          "totalOkCount": 49069,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "protected": {
+          "reqPerSecMedian": 8556,
+          "reqPerSecMin": 8555,
+          "reqPerSecMax": 11677,
+          "reqPerSecRounds": [
+            11677,
+            8555,
+            8556
+          ],
+          "latAvgMs": 6.95,
+          "latP50Ms": 6,
+          "latP97_5Ms": 13,
+          "latP99Ms": 16,
+          "latMaxMs": 158,
+          "throughputMBs": 3.88,
+          "totalOkCount": 57575,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        }
+      },
+      "errors": []
+    },
+    {
+      "id": "hapi",
+      "label": "Hapi 21 (Joi)",
+      "transport": "node:http",
+      "startupMsMedian": 530.8,
+      "startupMsRounds": [
+        530.8,
+        519.3,
+        769.5
+      ],
+      "idleMem": {
+        "rssMB": 70.55,
+        "heapUsedMB": 16.87
+      },
+      "peakMem": {
+        "rssMB": 115.05,
+        "heapUsedMB": 36.71
+      },
+      "scenarios": {
+        "ping_p1": {
+          "reqPerSecMedian": 11628,
+          "reqPerSecMin": 7711,
+          "reqPerSecMax": 18928,
+          "reqPerSecRounds": [
+            11628,
+            18928,
+            7711
+          ],
+          "latAvgMs": 4.99,
+          "latP50Ms": 4,
+          "latP97_5Ms": 14,
+          "latP99Ms": 19,
+          "latMaxMs": 101,
+          "throughputMBs": 2.67,
+          "totalOkCount": 76530,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "ping_p10": {
+          "reqPerSecMedian": 18880,
+          "reqPerSecMin": 16166,
+          "reqPerSecMax": 27264,
+          "reqPerSecRounds": [
+            27264,
+            18880,
+            16166
+          ],
+          "latAvgMs": 33.13,
+          "latP50Ms": 26,
+          "latP97_5Ms": 49,
+          "latP99Ms": 52,
+          "latMaxMs": 566,
+          "throughputMBs": 4.34,
+          "totalOkCount": 124612,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "params_query": {
+          "reqPerSecMedian": 7876,
+          "reqPerSecMin": 7640,
+          "reqPerSecMax": 14052,
+          "reqPerSecRounds": [
+            14052,
+            7876,
+            7640
+          ],
+          "latAvgMs": 7.65,
+          "latP50Ms": 7,
+          "latP97_5Ms": 14,
+          "latP99Ms": 16,
+          "latMaxMs": 98,
+          "throughputMBs": 2.19,
+          "totalOkCount": 59124,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_valid": {
+          "reqPerSecMedian": 3857,
+          "reqPerSecMin": 3798,
+          "reqPerSecMax": 8355,
+          "reqPerSecRounds": [
+            8355,
+            3798,
+            3857
+          ],
+          "latAvgMs": 16.06,
+          "latP50Ms": 15,
+          "latP97_5Ms": 23,
+          "latP99Ms": 31,
+          "latMaxMs": 400,
+          "throughputMBs": 1.44,
+          "totalOkCount": 32017,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_invalid": {
+          "reqPerSecMedian": 3725,
+          "reqPerSecMin": 3686,
+          "reqPerSecMax": 5266,
+          "reqPerSecRounds": [
+            5266,
+            3686,
+            3725
+          ],
+          "latAvgMs": 16.64,
+          "latP50Ms": 16,
+          "latP97_5Ms": 26,
+          "latP99Ms": 34,
+          "latMaxMs": 324,
+          "throughputMBs": 0.83,
+          "totalOkCount": 25351,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "protected": {
+          "reqPerSecMedian": 7875,
+          "reqPerSecMin": 7833,
+          "reqPerSecMax": 11020,
+          "reqPerSecRounds": [
+            11020,
+            7875,
+            7833
+          ],
+          "latAvgMs": 7.62,
+          "latP50Ms": 7,
+          "latP97_5Ms": 13,
+          "latP99Ms": 16,
+          "latMaxMs": 80,
+          "throughputMBs": 3.92,
+          "totalOkCount": 53461,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        }
+      },
+      "errors": []
+    },
+    {
+      "id": "express",
+      "label": "Express 5",
+      "transport": "node:http",
+      "startupMsMedian": 551.6,
+      "startupMsRounds": [
+        551.6,
+        388.4,
+        573.1
+      ],
+      "idleMem": {
+        "rssMB": 55.2,
+        "heapUsedMB": 12.11
+      },
+      "peakMem": {
+        "rssMB": 160.24,
+        "heapUsedMB": 54.85
+      },
+      "scenarios": {
+        "ping_p1": {
+          "reqPerSecMedian": 4296,
+          "reqPerSecMin": 3269,
+          "reqPerSecMax": 8041,
+          "reqPerSecRounds": [
+            4296,
+            8041,
+            3269
+          ],
+          "latAvgMs": 14.37,
+          "latP50Ms": 12,
+          "latP97_5Ms": 28,
+          "latP99Ms": 35,
+          "latMaxMs": 400,
+          "throughputMBs": 1.06,
+          "totalOkCount": 31206,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "ping_p10": {
+          "reqPerSecMedian": 8057,
+          "reqPerSecMin": 4652,
+          "reqPerSecMax": 10092,
+          "reqPerSecRounds": [
+            8057,
+            10092,
+            4652
+          ],
+          "latAvgMs": 77.41,
+          "latP50Ms": 60,
+          "latP97_5Ms": 131,
+          "latP99Ms": 137,
+          "latMaxMs": 892,
+          "throughputMBs": 1.99,
+          "totalOkCount": 45602,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "params_query": {
+          "reqPerSecMedian": 5866,
+          "reqPerSecMin": 3472,
+          "reqPerSecMax": 7390,
+          "reqPerSecRounds": [
+            7390,
+            5866,
+            3472
+          ],
+          "latAvgMs": 10.39,
+          "latP50Ms": 10,
+          "latP97_5Ms": 17,
+          "latP99Ms": 21,
+          "latMaxMs": 412,
+          "throughputMBs": 1.73,
+          "totalOkCount": 33451,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_valid": {
+          "reqPerSecMedian": 4210,
+          "reqPerSecMin": 2612,
+          "reqPerSecMax": 4556,
+          "reqPerSecRounds": [
+            4556,
+            4210,
+            2612
+          ],
+          "latAvgMs": 14.66,
+          "latP50Ms": 14,
+          "latP97_5Ms": 26,
+          "latP99Ms": 38,
+          "latMaxMs": 282,
+          "throughputMBs": 1.74,
+          "totalOkCount": 22749,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_invalid": {
+          "reqPerSecMedian": 4017,
+          "reqPerSecMin": 2730,
+          "reqPerSecMax": 4994,
+          "reqPerSecRounds": [
+            4994,
+            4017,
+            2730
+          ],
+          "latAvgMs": 15.43,
+          "latP50Ms": 15,
+          "latP97_5Ms": 22,
+          "latP99Ms": 30,
+          "latMaxMs": 321,
+          "throughputMBs": 1.05,
+          "totalOkCount": 23479,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "protected": {
+          "reqPerSecMedian": 4784,
+          "reqPerSecMin": 3617,
+          "reqPerSecMax": 6364,
+          "reqPerSecRounds": [
+            6364,
+            4784,
+            3617
+          ],
+          "latAvgMs": 12.83,
+          "latP50Ms": 11,
+          "latP97_5Ms": 23,
+          "latP99Ms": 33,
+          "latMaxMs": 182,
+          "throughputMBs": 2.46,
+          "totalOkCount": 29526,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        }
+      },
+      "errors": []
+    },
+    {
+      "id": "nestjs-fastify",
+      "label": "NestJS 11 (Fastify + class-val)",
+      "transport": "node:http",
+      "startupMsMedian": 1454.9,
+      "startupMsRounds": [
+        1454.9,
+        1404.7,
+        1924.4
+      ],
+      "idleMem": {
+        "rssMB": 84.84,
+        "heapUsedMB": 24.43
+      },
+      "peakMem": {
+        "rssMB": 121.12,
+        "heapUsedMB": 37.27
+      },
+      "scenarios": {
+        "ping_p1": {
+          "reqPerSecMedian": 21992,
+          "reqPerSecMin": 11096,
+          "reqPerSecMax": 24864,
+          "reqPerSecRounds": [
+            21992,
+            24864,
+            11096
+          ],
+          "latAvgMs": 2.34,
+          "latP50Ms": 2,
+          "latP97_5Ms": 5,
+          "latP99Ms": 5,
+          "latMaxMs": 36,
+          "throughputMBs": 4.09,
+          "totalOkCount": 115903,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "ping_p10": {
+          "reqPerSecMedian": 39952,
+          "reqPerSecMin": 20096,
+          "reqPerSecMax": 44080,
+          "reqPerSecRounds": [
+            39952,
+            44080,
+            20096
+          ],
+          "latAvgMs": 15.48,
+          "latP50Ms": 18,
+          "latP97_5Ms": 21,
+          "latP99Ms": 24,
+          "latMaxMs": 277,
+          "throughputMBs": 7.43,
+          "totalOkCount": 208244,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "params_query": {
+          "reqPerSecMedian": 17024,
+          "reqPerSecMin": 8956,
+          "reqPerSecMax": 18424,
+          "reqPerSecRounds": [
+            18424,
+            17024,
+            8956
+          ],
+          "latAvgMs": 3.27,
+          "latP50Ms": 3,
+          "latP97_5Ms": 5,
+          "latP99Ms": 7,
+          "latMaxMs": 38,
+          "throughputMBs": 4,
+          "totalOkCount": 88822,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_valid": {
+          "reqPerSecMedian": 7850,
+          "reqPerSecMin": 4084,
+          "reqPerSecMax": 8900,
+          "reqPerSecRounds": [
+            8900,
+            7850,
+            4084
+          ],
+          "latAvgMs": 7.67,
+          "latP50Ms": 7,
+          "latP97_5Ms": 10,
+          "latP99Ms": 15,
+          "latMaxMs": 439,
+          "throughputMBs": 2.76,
+          "totalOkCount": 41663,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_invalid": {
+          "reqPerSecMedian": 6856,
+          "reqPerSecMin": 3597,
+          "reqPerSecMax": 8078,
+          "reqPerSecRounds": [
+            8078,
+            6856,
+            3597
+          ],
+          "latAvgMs": 8.82,
+          "latP50Ms": 9,
+          "latP97_5Ms": 11,
+          "latP99Ms": 17,
+          "latMaxMs": 202,
+          "throughputMBs": 3.11,
+          "totalOkCount": 37063,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "protected": {
+          "reqPerSecMedian": 19928,
+          "reqPerSecMin": 9504,
+          "reqPerSecMax": 21192,
+          "reqPerSecRounds": [
+            21192,
+            19928,
+            9504
+          ],
+          "latAvgMs": 2.6,
+          "latP50Ms": 2,
+          "latP97_5Ms": 5,
+          "latP99Ms": 6,
+          "latMaxMs": 39,
+          "throughputMBs": 9.05,
+          "totalOkCount": 101250,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        }
+      },
+      "errors": []
+    },
+    {
+      "id": "nestjs-express",
+      "label": "NestJS 11 (Express + class-val)",
+      "transport": "node:http",
+      "startupMsMedian": 733.3,
+      "startupMsRounds": [
+        733.3,
+        560.9,
+        1191.7
+      ],
+      "idleMem": {
+        "rssMB": 84.25,
+        "heapUsedMB": 21.65
+      },
+      "peakMem": {
+        "rssMB": 220.02,
+        "heapUsedMB": 86.74
+      },
+      "scenarios": {
+        "ping_p1": {
+          "reqPerSecMedian": 6110,
+          "reqPerSecMin": 2389,
+          "reqPerSecMax": 6398,
+          "reqPerSecRounds": [
+            6398,
+            6110,
+            2389
+          ],
+          "latAvgMs": 9.97,
+          "latP50Ms": 9,
+          "latP97_5Ms": 15,
+          "latP99Ms": 17,
+          "latMaxMs": 778,
+          "throughputMBs": 1.51,
+          "totalOkCount": 29789,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "ping_p10": {
+          "reqPerSecMedian": 7744,
+          "reqPerSecMin": 4020,
+          "reqPerSecMax": 8555,
+          "reqPerSecRounds": [
+            7744,
+            8555,
+            4020
+          ],
+          "latAvgMs": 80.42,
+          "latP50Ms": 65,
+          "latP97_5Ms": 140,
+          "latP99Ms": 145,
+          "latMaxMs": 1889,
+          "throughputMBs": 1.91,
+          "totalOkCount": 40638,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "params_query": {
+          "reqPerSecMedian": 5002,
+          "reqPerSecMin": 2702,
+          "reqPerSecMax": 5850,
+          "reqPerSecRounds": [
+            5002,
+            5850,
+            2702
+          ],
+          "latAvgMs": 12.28,
+          "latP50Ms": 12,
+          "latP97_5Ms": 17,
+          "latP99Ms": 21,
+          "latMaxMs": 515,
+          "throughputMBs": 1.48,
+          "totalOkCount": 27104,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_valid": {
+          "reqPerSecMedian": 3306,
+          "reqPerSecMin": 1578,
+          "reqPerSecMax": 3817,
+          "reqPerSecRounds": [
+            3306,
+            3817,
+            1578
+          ],
+          "latAvgMs": 18.78,
+          "latP50Ms": 18,
+          "latP97_5Ms": 24,
+          "latP99Ms": 37,
+          "latMaxMs": 709,
+          "throughputMBs": 1.36,
+          "totalOkCount": 17399,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "post_invalid": {
+          "reqPerSecMedian": 3419,
+          "reqPerSecMin": 1561,
+          "reqPerSecMax": 3465,
+          "reqPerSecRounds": [
+            3465,
+            3419,
+            1561
+          ],
+          "latAvgMs": 18.14,
+          "latP50Ms": 17,
+          "latP97_5Ms": 25,
+          "latP99Ms": 36,
+          "latMaxMs": 965,
+          "throughputMBs": 1.76,
+          "totalOkCount": 16888,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        },
+        "protected": {
+          "reqPerSecMedian": 6002,
+          "reqPerSecMin": 2751,
+          "reqPerSecMax": 6048,
+          "reqPerSecRounds": [
+            6002,
+            6048,
+            2751
+          ],
+          "latAvgMs": 10.16,
+          "latP50Ms": 10,
+          "latP97_5Ms": 15,
+          "latP99Ms": 18,
+          "latMaxMs": 135,
+          "throughputMBs": 3.09,
+          "totalOkCount": 29599,
+          "totalUnexpectedStatus": 0,
+          "totalErrors": 0,
+          "totalTimeouts": 0
+        }
+      },
+      "errors": []
+    }
+  ]
+}

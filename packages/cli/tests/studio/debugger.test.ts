@@ -53,5 +53,11 @@ describe('Studio Debugger & Stack Trace Parser', () => {
         expect(result.lines.find((l) => l.isTarget)?.num).toBe(5);
       }
     });
+
+    it('should refuse to read sensitive project files like .env or keys', async () => {
+      const envFile = path.resolve(process.cwd(), '.env');
+      const result = await readSourceContext(envFile, 1, 5);
+      expect(result).toBeNull();
+    });
   });
 });

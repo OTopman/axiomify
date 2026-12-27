@@ -2,14 +2,21 @@
  * Swift Client Emitter.
  * Emits URLSession async/await methods in idiomatic camelCase.
  */
-import type { IRSchema, IREndpoint, IRTypeRef } from '../../../ir/types';
+import type { IREndpoint, IRSchema, IRTypeRef } from '../../../ir/types';
 import { Emitter } from '../../emitter';
+import {
+  assertSafeIdentifier,
+  escapeSwiftString,
+  toSafeCamelIdent,
+} from '../../sanitize';
 
 export class SwiftClientEmitter {
   constructor(
     private schema: IRSchema,
     private className: string = 'ApiClient',
-  ) {}
+  ) {
+    assertSafeIdentifier(className, 'className', 'general');
+  }
 
   emitAll(): string {
     const emitter = new Emitter('    ');
@@ -65,20 +72,32 @@ export class SwiftClientEmitter {
       `public func ${methodName}(${args.join(', ')}) async throws -> ${retType} {`,
       `}`,
       () => {
-        const method = ep.method?.toUpperCase() || 'GET';
-        const pathTemplate = ep.path || '/';
+        const method =
+          (ep.method?.toUpperCase() || 'GET').replace(/[^A-Z]/g, '') || 'GET';
+        const pathTemplate = escapeSwiftString(ep.path || '/');
 
-        // Path parameter replacement: e.g. {userId} -> \(userId)
         let pathExpr = pathTemplate;
-        for (const p of ep.pathParams) {
-          pathExpr = pathExpr.replace(
-            `{${p.name}}`,
-            `\\(${this.toCamelCase(p.name)})`,
+        if (ep.pathParams.length > 0) {
+          emitter.line(
+            `let pathAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))`,
           );
+          for (const p of ep.pathParams) {
+            const camel = this.toCamelCase(p.name);
+            emitter.line(
+              `let encoded_${camel} = String(describing: ${camel}).addingPercentEncoding(withAllowedCharacters: pathAllowed) ?? ""`,
+            );
+            pathExpr = pathExpr.replace(`{${p.name}}`, `\\(encoded_${camel})`);
+          }
         }
 
         emitter.line(
-          `var components = URLComponents(url: baseURL.appendingPathComponent("${pathExpr}"), resolvingAgainstBaseURL: true)!`,
+          `var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: true)!`,
+        );
+        emitter.line(
+          `let basePath = components.percentEncodedPath == "/" ? "" : components.percentEncodedPath`,
+        );
+        emitter.line(
+          `components.percentEncodedPath = basePath + "${pathExpr}"`,
         );
 
         if (ep.queryParams.length > 0) {
@@ -87,7 +106,7 @@ export class SwiftClientEmitter {
             const camelName = this.toCamelCase(q.name);
             emitter.block(`if let val = ${camelName} {`, `}`, () => {
               emitter.line(
-                `queryItems.append(URLQueryItem(name: "${q.name}", value: String(describing: val)))`,
+                `queryItems.append(URLQueryItem(name: "${escapeSwiftString(q.name)}", value: String(describing: val)))`,
               );
             });
           }
@@ -155,8 +174,6 @@ export class SwiftClientEmitter {
   }
 
   private toCamelCase(str: string): string {
-    return str
-      .replace(/_([a-z])/g, (_, c) => c.toUpperCase())
-      .replace(/^[A-Z]/, (c) => c.toLowerCase());
+    return toSafeCamelIdent(str);
   }
 }

@@ -21,6 +21,11 @@ export interface OpenApiOptions {
    * @example [{ bearerAuth: [] }]
    */
   security?: Array<Record<string, string[]>>;
+  /**
+   * OpenAPI 3.1.0 root-level Webhooks Object (§4.7.1).
+   * Keys are webhook names; values are OpenAPI Path Item Objects.
+   */
+  webhooks?: Record<string, Record<string, unknown>>;
 }
 
 // ─── Zod → JSON Schema conversion ────────────────────────────────────────────
@@ -117,6 +122,12 @@ export class OpenApiGenerator {
 
     if (this.options.components) spec.components = this.options.components;
     if (this.options.security) spec.security = this.options.security;
+    if (
+      this.options.webhooks &&
+      Object.keys(this.options.webhooks).length > 0
+    ) {
+      spec.webhooks = this.options.webhooks;
+    }
 
     const components = this.options.components as
       Record<string, unknown> | undefined;

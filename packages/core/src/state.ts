@@ -50,6 +50,34 @@ export class RequestStateImpl implements RequestState {
         }
         return Reflect.set(target, prop, value, receiver);
       },
+      has(target, prop) {
+        if (typeof prop === 'string') {
+          return target._data.has(prop);
+        }
+        return Reflect.has(target, prop);
+      },
+      ownKeys(target) {
+        return Array.from(target._data.keys());
+      },
+      getOwnPropertyDescriptor(target, prop) {
+        if (typeof prop === 'string' && target._data.has(prop)) {
+          return {
+            configurable: true,
+            enumerable: true,
+            writable: false,
+            value: target._data.get(prop),
+          };
+        }
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+      deleteProperty(target, prop) {
+        if (typeof prop === 'string' && target._data.has(prop)) {
+          throw new AxiomifyError(
+            `AxiomifyError: State key "${prop}" is immutable once set.`,
+          );
+        }
+        return Reflect.deleteProperty(target, prop);
+      },
     }) as any;
   }
 }

@@ -1,9 +1,9 @@
-import { ClientConfig, ClientRequest, ClientResponse, SdkError } from './types';
+import { LruTtlCache } from './cache';
+import { CircuitBreaker } from './circuit-breaker';
 import { InterceptorManager } from './interceptors';
 import { withRetry } from './retry';
-import { CircuitBreaker } from './circuit-breaker';
-import { LruTtlCache } from './cache';
-import { safeJsonStringify, isBinaryData } from './serializer';
+import { isBinaryData, safeJsonStringify } from './serializer';
+import { ClientConfig, ClientRequest, ClientResponse, SdkError } from './types';
 
 export class BaseClient {
   protected config: ClientConfig;
@@ -15,9 +15,7 @@ export class BaseClient {
   constructor(config: ClientConfig) {
     this.config = config;
     this.interceptors = new InterceptorManager();
-    this.circuitBreaker = new CircuitBreaker(
-      config.circuitBreakerConfig as any,
-    );
+    this.circuitBreaker = new CircuitBreaker(config.circuitBreakerConfig);
     this.cache = new LruTtlCache(100, config.cacheTtlMs || 60000);
   }
 
@@ -27,16 +25,28 @@ export class BaseClient {
     const currentReq = await this.interceptors.runRequestInterceptors(req);
     const headers = await this.createHeaders(currentReq);
     const isGet = currentReq.method === 'GET';
+    const canDedupe = isGet && !currentReq.signal;
     const cacheKey = this.createCacheKey(currentReq, headers);
 
     // 1. Caching Check
     if (this.config.enableCache && isGet) {
+      if (currentReq.signal?.aborted) {
+        const reason = currentReq.signal.reason;
+        if (reason instanceof Error) throw reason;
+        const abortErr = new Error(
+          typeof reason === 'string' ? reason : 'The operation was aborted',
+        );
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       const cached = this.cache.get(cacheKey);
       if (cached) return cached.data as T;
     }
 
-    // 2. Request Deduplication for in-flight requests
-    if (isGet) {
+    // 2. Request Deduplication for in-flight requests (bypassed when a caller
+    // passes an AbortSignal so each signal-bearing request cancels independently
+    // without cancelling or blocking unrelated callers).
+    if (canDedupe) {
       const inFlight = this.inFlightRequests.get(cacheKey);
       if (inFlight) return inFlight as Promise<T>;
     }
@@ -47,7 +57,7 @@ export class BaseClient {
       cacheKey,
     );
 
-    if (isGet) {
+    if (canDedupe) {
       this.inFlightRequests.set(cacheKey, requestPromise);
     }
 
@@ -55,7 +65,7 @@ export class BaseClient {
       const res = await requestPromise;
       return res;
     } finally {
-      if (isGet) {
+      if (canDedupe) {
         this.inFlightRequests.delete(cacheKey);
       }
     }
@@ -69,7 +79,7 @@ export class BaseClient {
     // 3. Circuit Breaker Wrapper
     return this.circuitBreaker.run(async () => {
       // Build url
-      const url = new URL(req.path, this.config.baseUrl);
+      const url = buildSafeRequestUrl(this.config.baseUrl, req.path);
       if (req.query) {
         for (const [key, value] of Object.entries(req.query)) {
           if (value !== undefined && value !== null) {
@@ -106,21 +116,56 @@ export class BaseClient {
       const fetchImpl = this.config.fetch || globalThis.fetch;
 
       const execRequest = async () => {
+        if (req.signal?.aborted) {
+          const reason = req.signal.reason;
+          if (reason instanceof Error) throw reason;
+          const abortErr = new Error(
+            typeof reason === 'string' ? reason : 'The operation was aborted',
+          );
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
+
         const attemptHeaders = new Headers(headers);
         const attemptOpts: RequestInit = {
           ...fetchOpts,
           headers: attemptHeaders,
         };
-        let abortController: AbortController | undefined;
-        let timeoutId: any;
+        let timeoutController: AbortController | undefined;
+        let combinedController: AbortController | undefined;
+        let onCallerAbort: (() => void) | undefined;
+        let onTimeoutAbort: (() => void) | undefined;
+        let timeoutId: ReturnType<typeof setTimeout> | undefined;
 
         if (this.config.timeoutMs) {
-          abortController = new AbortController();
-          attemptOpts.signal = abortController.signal;
+          timeoutController = new AbortController();
           timeoutId = setTimeout(
-            () => abortController?.abort(),
+            () => timeoutController?.abort(),
             this.config.timeoutMs,
           );
+        }
+
+        if (req.signal && timeoutController) {
+          if (typeof AbortSignal.any === 'function') {
+            attemptOpts.signal = AbortSignal.any([
+              req.signal,
+              timeoutController.signal,
+            ]);
+          } else {
+            combinedController = new AbortController();
+            onCallerAbort = () => combinedController?.abort(req.signal?.reason);
+            onTimeoutAbort = () =>
+              combinedController?.abort(timeoutController?.signal.reason);
+            req.signal.addEventListener('abort', onCallerAbort, { once: true });
+            timeoutController.signal.addEventListener('abort', onTimeoutAbort, {
+              once: true,
+            });
+            attemptOpts.signal = combinedController.signal;
+          }
+        } else if (req.signal) {
+          attemptOpts.signal = req.signal;
+        } else if (timeoutController) {
+          attemptOpts.signal = timeoutController.signal;
         }
 
         try {
@@ -174,10 +219,23 @@ export class BaseClient {
           return await this.interceptors.runErrorInterceptors(err);
         } finally {
           if (timeoutId) clearTimeout(timeoutId);
+          if (onCallerAbort && req.signal) {
+            req.signal.removeEventListener('abort', onCallerAbort);
+          }
+          if (onTimeoutAbort && timeoutController) {
+            timeoutController.signal.removeEventListener(
+              'abort',
+              onTimeoutAbort,
+            );
+          }
         }
       };
 
-      return withRetry(execRequest, this.config.retryConfig);
+      return withRetry(execRequest, this.config.retryConfig, {
+        method: req.method,
+        headers,
+        signal: req.signal,
+      });
     });
   }
 
@@ -204,4 +262,31 @@ export class BaseClient {
     );
     return JSON.stringify([req.method, req.path, query, headerValues]);
   }
+}
+
+function buildSafeRequestUrl(baseUrl: string, reqPath: string): URL {
+  const base = new URL(baseUrl);
+  const trimmed = reqPath.trim();
+  if (trimmed.startsWith('//') || /^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed)) {
+    const candidate = new URL(trimmed, base);
+    if (candidate.origin !== base.origin) {
+      throw new SdkError(`Blocked cross-origin request path: ${reqPath}`, 0);
+    }
+    return candidate;
+  }
+
+  const basePath = base.pathname.replace(/\/+$/, '');
+  const relPath = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  const fullPath =
+    basePath &&
+    basePath !== '/' &&
+    relPath !== basePath &&
+    !relPath.startsWith(`${basePath}/`)
+      ? `${basePath}${relPath}`
+      : relPath;
+  const resolved = new URL(fullPath, base.origin);
+  if (resolved.origin !== base.origin) {
+    throw new SdkError(`Blocked cross-origin request path: ${reqPath}`, 0);
+  }
+  return resolved;
 }

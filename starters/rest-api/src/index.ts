@@ -64,7 +64,11 @@ app.group('/api/v1', (v1) => {
       response: taskSchema,
     },
     handler: (req, res) => {
-      const task = { id: crypto.randomUUID(), title: req.body.title, complete: false };
+      const task = {
+        id: crypto.randomUUID(),
+        title: req.body.title,
+        complete: false,
+      };
       tasks.set(task.id, task);
       res.status(201).send(task);
     },
@@ -76,7 +80,8 @@ if (require.main === module) {
   // inject-style test suite run anywhere supported by core, while production
   // startup still fails fast if the selected Node/uWS binary is unavailable.
   // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const { NativeAdapter } = require('@axiomify/native') as typeof import('@axiomify/native');
+  const { NativeAdapter } =
+    require('@axiomify/native') as typeof import('@axiomify/native');
   new NativeAdapter(app, { port }).listen(() => {
     console.log(`REST API listening on :${port}`);
   });

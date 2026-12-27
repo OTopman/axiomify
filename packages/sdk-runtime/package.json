@@ -20,6 +20,14 @@
     "test": "vitest run tests --config ../../vitest.config.mts"
   },
   "dependencies": {},
+  "peerDependencies": {
+    "ws": ">=8.0.0"
+  },
+  "peerDependenciesMeta": {
+    "ws": {
+      "optional": true
+    }
+  },
   "keywords": [
     "axiomify",
     "sdk",

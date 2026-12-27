@@ -3,14 +3,21 @@
  * Emits a net/http client struct with context-aware methods, functional options,
  * and path parameter interpolation.
  */
-import type { IRSchema, IREndpoint, IRTypeRef } from '../../../ir/types';
+import type { IREndpoint, IRSchema, IRTypeRef } from '../../../ir/types';
 import { Emitter } from '../../emitter';
+import {
+  assertSafeIdentifier,
+  escapeDoubleQuoted,
+  toSafePascalIdent,
+} from '../../sanitize';
 
 export class GoClientEmitter {
   constructor(
     private schema: IRSchema,
     private pkgName: string,
-  ) {}
+  ) {
+    assertSafeIdentifier(pkgName, 'pkgName', 'general');
+  }
 
   emitAll(): string {
     const emitter = new Emitter('\t');
@@ -79,8 +86,7 @@ export class GoClientEmitter {
   }
 
   private emitMethod(emitter: Emitter, ep: IREndpoint): void {
-    const methodName =
-      ep.operationId.charAt(0).toUpperCase() + ep.operationId.slice(1);
+    const methodName = toSafePascalIdent(ep.operationId);
     const reqStructName = `${methodName}Request`;
     const hasParams =
       ep.pathParams.length > 0 || ep.queryParams.length > 0 || ep.requestBody;
@@ -111,14 +117,15 @@ export class GoClientEmitter {
       `func (c *Client) ${methodName}(ctx context.Context${hasParams ? ', ' + args : ''}) (*${retType}, error) {`,
       `}`,
       () => {
-        const method = ep.method?.toUpperCase() || 'GET';
-        const pathTemplate = ep.path || '/';
+        const method =
+          (ep.method?.toUpperCase() || 'GET').replace(/[^A-Z]/g, '') || 'GET';
+        const pathTemplate = escapeDoubleQuoted(ep.path || '/');
 
-        // Interpolate path parameters
+        // Interpolate path parameters safely with url.PathEscape
         emitter.line(`reqURL := c.BaseURL + "${pathTemplate}"`);
         for (const p of ep.pathParams) {
           emitter.line(
-            `reqURL = strings.ReplaceAll(reqURL, "{${p.name}}", fmt.Sprintf("%v", req.${this.capitalize(p.name)}))`,
+            `reqURL = strings.ReplaceAll(reqURL, "{${escapeDoubleQuoted(p.name)}}", url.PathEscape(fmt.Sprintf("%v", req.${this.capitalize(p.name)})))`,
           );
         }
 
@@ -127,10 +134,9 @@ export class GoClientEmitter {
           emitter.line(`if err != nil { return nil, err }`);
           emitter.line(`q := u.Query()`);
           for (const q of ep.queryParams) {
-            // Format query params based on types
             const capName = this.capitalize(q.name);
             emitter.line(
-              `q.Set("${q.name}", fmt.Sprintf("%v", req.${capName}))`,
+              `q.Set("${escapeDoubleQuoted(q.name)}", fmt.Sprintf("%v", req.${capName}))`,
             );
           }
           emitter.line(`u.RawQuery = q.Encode()`);

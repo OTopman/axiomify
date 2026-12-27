@@ -15,11 +15,11 @@
  * declared in the manifest. Shell strings are spawned with inherited stdio
  * and their exit code is propagated; functions are awaited.
  */
+import type { Command } from 'commander';
 import { spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import pc from 'picocolors';
-import type { Command } from 'commander';
 import { symbols } from '../utils/format';
 
 export type DbAction = 'migrate' | 'seed' | 'generate';
@@ -174,13 +174,87 @@ export async function loadManifest(
 
 // ─── Execution ───────────────────────────────────────────────────────────────
 
-function runShell(command: string, cwd: string): Promise<number> {
+function tokenizeCommand(command: string): string[] | null {
+  if (/[\x00\r\n`]|&&|\|\||[;|><]|\$\(/.test(command)) {
+    return null;
+  }
+  const args: string[] = [];
+  let current = '';
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  let hasToken = false;
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      hasToken = true;
+      continue;
+    }
+    if (!inSingle && ch === '\\') {
+      escaped = true;
+      hasToken = true;
+      continue;
+    }
+    if (!inDouble && ch === "'") {
+      inSingle = !inSingle;
+      hasToken = true;
+      continue;
+    }
+    if (!inSingle && ch === '"') {
+      inDouble = !inDouble;
+      hasToken = true;
+      continue;
+    }
+    if (!inSingle && !inDouble && /\s/.test(ch)) {
+      if (hasToken) {
+        args.push(current);
+        current = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+
+  if (inSingle || inDouble || escaped) {
+    return null;
+  }
+  if (hasToken) {
+    args.push(current);
+  }
+  return args.length > 0 ? args : null;
+}
+
+function runCommand(command: string, cwd: string): Promise<number> {
   return new Promise((resolve) => {
-    const child = spawn(command, {
-      cwd,
-      shell: true,
-      stdio: 'inherit',
-    });
+    if (/[\x00\r\n]/.test(command)) {
+      console.error(
+        pc.red('✗ Invalid control characters in database command.'),
+      );
+      resolve(1);
+      return;
+    }
+
+    const argv = tokenizeCommand(command);
+    if (argv && argv[0] === 'node') {
+      argv[0] = process.execPath;
+    }
+    const child = argv
+      ? spawn(argv[0], argv.slice(1), {
+          cwd,
+          shell: false,
+          stdio: 'inherit',
+        })
+      : spawn(command, {
+          cwd,
+          shell: true,
+          stdio: 'inherit',
+        });
+
     child.on('error', (err) => {
       console.error(pc.red('✗ Failed to spawn command:'), err.message);
       resolve(1);
@@ -249,7 +323,7 @@ export async function runDbAction(
 
   if (typeof cmd === 'string') {
     console.log(`${symbols.arrow} ${pc.bold(`db ${action}`)}: ${pc.cyan(cmd)}`);
-    const code = await runShell(cmd, cwd);
+    const code = await runCommand(cmd, cwd);
     if (code === 0) {
       console.log(`${symbols.ok} db ${action} completed`);
     } else {

@@ -1,10 +1,10 @@
-import { Generator, type GeneratedFile } from '../../generator';
 import { TypeGraph } from '../../../ir/type-graph';
-import { TsTypeEmitter } from './type-emitter';
-import { TsClientEmitter } from './client-emitter';
-import { TsValidatorEmitter } from './validator-emitter';
-import { TsReactQueryEmitter } from './react-query-emitter';
+import { Generator, type GeneratedFile } from '../../generator';
 import { GeneratorRegistry } from '../../registry';
+import { TsClientEmitter } from './client-emitter';
+import { TsReactQueryEmitter } from './react-query-emitter';
+import { TsTypeEmitter } from './type-emitter';
+import { TsValidatorEmitter } from './validator-emitter';
 
 export class TypeScriptGenerator extends Generator {
   async generate(): Promise<GeneratedFile[]> {
@@ -44,7 +44,7 @@ export class TypeScriptGenerator extends Generator {
             ...(this.options.runtime
               ? { '@axiomify/sdk-runtime': 'latest' }
               : {}),
-            zod: '^3.22.0',
+            zod: this.options.zodVersion || '^4.0.0',
             '@tanstack/react-query': '^5.0.0',
           },
         },

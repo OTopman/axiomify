@@ -79,6 +79,11 @@ export interface SessionOptions {
    * (limits the value of a stolen cookie under rolling expiry). Optional.
    */
   absoluteTimeout?: number;
+  /**
+   * Optional trusted-proxy predicate used when `cookie.secure` is `'auto'`.
+   * When provided, `X-Forwarded-Proto` is only honored if `isTrustedProxy(req.ip)` returns `true`.
+   */
+  isTrustedProxy?: (ip: string) => boolean;
 }
 
 /**
@@ -142,6 +147,7 @@ interface SessionPluginContext {
   saveUninitialized: boolean;
   idleTtl: number;
   absoluteTimeout?: number;
+  isTrustedProxy?: (ip: string) => boolean;
 }
 
 class SessionInternal {
@@ -184,7 +190,10 @@ class SessionInternal {
     // its Path matches the one the session cookie was set with.
     const resolved: CookieOptions = { path: '/', ...rest };
     if (secure === 'auto') {
-      resolved.secure = isHttpsForwarded(this.req);
+      const trusted = this.ctx.isTrustedProxy
+        ? this.ctx.isTrustedProxy(this.req.ip || '')
+        : true;
+      resolved.secure = trusted ? isHttpsForwarded(this.req) : false;
     } else if (secure !== undefined) {
       resolved.secure = secure;
     }
@@ -526,6 +535,7 @@ function buildPluginContext(options: SessionOptions): SessionPluginContext {
     saveUninitialized: options.saveUninitialized ?? false,
     idleTtl,
     absoluteTimeout: options.absoluteTimeout,
+    isTrustedProxy: options.isTrustedProxy,
   };
 }
 

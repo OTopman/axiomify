@@ -2,14 +2,30 @@ import type {
   Axiomify,
   AxiomifyRequest,
   AxiomifyResponse,
+  StoredFileRef,
   UploadedFile,
+  UploadStorage,
 } from '@axiomify/core';
 import Busboy from 'busboy';
-import { createWriteStream } from 'fs';
+import { open, unlink } from 'fs/promises';
 import { randomUUID } from 'node:crypto';
-import { mkdir, open, unlink } from 'fs/promises';
 import path from 'path';
-import { pipeline } from 'stream/promises';
+import { Transform } from 'stream';
+import {
+  DiskUploadStorage,
+  MemoryUploadStorage,
+  StreamUploadStorage,
+  type StreamUploadStorageHandlers,
+} from './storage';
+
+export {
+  DiskUploadStorage,
+  MemoryUploadStorage,
+  StreamUploadStorage,
+  type StoredFileRef,
+  type StreamUploadStorageHandlers,
+  type UploadStorage,
+};
 
 declare module '@axiomify/core' {
   interface AxiomifyRequest<Body, Query, Params> {
@@ -29,24 +45,68 @@ function sanitizeFilename(name: string): string {
   return cleaned || `upload-${Date.now()}`;
 }
 
-/**
- * Creates the upload directory if it does not exist.
- * Uses `mkdir({ recursive: true })` atomically — no TOCTOU race.
- */
-async function ensureDir(dir: string): Promise<void> {
-  await mkdir(dir, { recursive: true });
-}
+const SAFE_MIME_TO_EXT: Record<string, string> = {
+  'image/jpeg': '.jpg',
+  'image/png': '.png',
+  'image/gif': '.gif',
+  'image/webp': '.webp',
+  'application/pdf': '.pdf',
+  'application/zip': '.zip',
+  'application/gzip': '.gz',
+  'video/mp4': '.mp4',
+  'text/plain': '.txt',
+  'text/csv': '.csv',
+  'application/json': '.json',
+};
 
-function createGeneratedFilename(originalName: string): string {
+const DANGEROUS_EXTENSIONS = new Set([
+  '.html',
+  '.htm',
+  '.xhtml',
+  '.svg',
+  '.svgz',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.ts',
+  '.jsx',
+  '.tsx',
+  '.php',
+  '.phtml',
+  '.asp',
+  '.aspx',
+  '.jsp',
+  '.sh',
+  '.bash',
+  '.bat',
+  '.cmd',
+  '.exe',
+  '.dll',
+  '.msi',
+]);
+
+const FORBIDDEN_FIELD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function createGeneratedFilename(
+  originalName: string,
+  mimeType: string,
+): string {
   const safeOriginal = sanitizeFilename(originalName);
-  const ext = path.extname(safeOriginal).toLowerCase();
+  const mimeExt = SAFE_MIME_TO_EXT[mimeType.toLowerCase()];
+  if (mimeExt) {
+    return `${randomUUID()}${mimeExt}`;
+  }
+  const origExt = path.extname(safeOriginal).toLowerCase();
+  const ext = DANGEROUS_EXTENSIONS.has(origExt) ? '.bin' : origExt || '.bin';
   return `${randomUUID()}${ext}`;
 }
+
+const SNIFF_HEAD_BYTES = 65536;
 
 async function readFileHead(filePath: string): Promise<Buffer> {
   const handle = await open(filePath, 'r');
   try {
-    const buffer = Buffer.alloc(4100);
+    const buffer = Buffer.alloc(SNIFF_HEAD_BYTES);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
     return buffer.subarray(0, bytesRead);
   } finally {
@@ -111,12 +171,67 @@ function detectMime(buffer: Buffer): string | undefined {
     return 'video/mp4';
   }
 
-  const asText = buffer.subarray(0, 512).toString('utf8').trimStart();
-  if (/^<\?xml[\s\S]*<svg[\s>]/i.test(asText) || /^<svg[\s>]/i.test(asText)) {
+  const asText = buffer.toString('utf8');
+  if (isSvgMarkup(asText)) {
     return 'image/svg+xml';
   }
 
   return undefined;
+}
+
+/**
+ * Guaranteed O(n) linear SVG prolog/root detector (avoids regex backtracking
+ * on repeated XML comments or processing instructions).
+ */
+function isSvgMarkup(text: string): boolean {
+  let i = 0;
+  const len = text.length;
+
+  const skipWs = () => {
+    while (i < len) {
+      const ch = text.charCodeAt(i);
+      if (ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 0xfeff) {
+        i++;
+      } else {
+        break;
+      }
+    }
+  };
+
+  while (i < len) {
+    skipWs();
+    if (text.startsWith('<?', i)) {
+      const end = text.indexOf('?>', i + 2);
+      if (end === -1) return false;
+      i = end + 2;
+      continue;
+    }
+    if (text.startsWith('<!--', i)) {
+      const end = text.indexOf('-->', i + 4);
+      if (end === -1) return false;
+      i = end + 3;
+      continue;
+    }
+    if (text.slice(i, i + 9).toUpperCase() === '<!DOCTYPE') {
+      const end = text.indexOf('>', i + 9);
+      if (end === -1) return false;
+      i = end + 1;
+      continue;
+    }
+    break;
+  }
+
+  if (text.slice(i, i + 4).toLowerCase() !== '<svg') return false;
+  if (i + 4 >= len) return false;
+  const next = text.charCodeAt(i + 4);
+  return (
+    next === 62 || // >
+    next === 47 || // /
+    next === 32 || // space
+    next === 9 || // \t
+    next === 10 || // \n
+    next === 13 // \r
+  );
 }
 
 const SNIFFABLE_MIME_TYPES = new Set([
@@ -156,14 +271,11 @@ function mimeMatches(detected: string, accept: string[]): boolean {
   });
 }
 
-async function validateFileContent(
-  filePath: string,
-  accept: string[],
-): Promise<void> {
+function validateHeadBuffer(head: Buffer, accept: string[]): void {
   // Always sniff — never trust the client-declared MIME/Content-Type. Types
   // such as application/octet-stream, text/csv or unknown types would
   // otherwise skip magic-byte inspection and be admitted on attacker input.
-  const detected = detectMime(await readFileHead(filePath));
+  const detected = detectMime(head);
 
   // Content whose type we can positively detect must be consistent with an
   // accepted type; mismatches (e.g. a script disguised as image/png) reject.
@@ -192,14 +304,24 @@ async function validateFileContent(
   }
 }
 
+export interface UseUploadOptions {
+  /** Automatically delete uploaded files after the handler completes. */
+  autoCleanup?: boolean;
+  /**
+   * Default pluggable storage backend used for fields that do not specify
+   * their own `storage` backend. Defaults to `new DiskUploadStorage()`.
+   */
+  storage?: UploadStorage;
+}
+
 /**
- * Validates multipart part MIME headers as a fast pre-check, then verifies the
- * saved file's magic bytes for known content types before route handlers run.
+ * Validates multipart part MIME headers as a fast pre-check, streams uploads
+ * through the configured storage backend (disk, memory, or custom S3/R2/GCS
+ * stream), and verifies magic bytes on the first 64 KiB before route handlers run.
  */
-export function useUpload(
-  app: Axiomify,
-  options: { autoCleanup?: boolean } = {},
-): void {
+export function useUpload(app: Axiomify, options: UseUploadOptions = {}): void {
+  const defaultStorage = options.storage ?? new DiskUploadStorage();
+
   app.addHook(
     'onPreHandler',
     async (req: AxiomifyRequest, _res: AxiomifyResponse, match: any) => {
@@ -213,15 +335,36 @@ export function useUpload(
       if (!mutableReq.uploadedFiles) {
         mutableReq.uploadedFiles = [];
       }
+      const storedEntries: Array<{
+        storage: UploadStorage;
+        ref: StoredFileRef;
+      }> = [];
+      const fileWrites: Promise<void>[] = [];
+      let cleanedUp = false;
+
       if (!mutableReq.cleanup) {
         mutableReq.cleanup = async () => {
+          cleanedUp = true;
+          // Wait for any in-flight storage.put() tasks to settle before
+          // draining so late-resolving uploads are never orphaned.
+          if (fileWrites.length > 0) {
+            await Promise.allSettled([...fileWrites]);
+          }
+          const tasks: Promise<unknown>[] = [];
+          if (storedEntries.length > 0) {
+            const entries = storedEntries.splice(0);
+            for (const entry of entries) {
+              tasks.push(entry.storage.delete(entry.ref).catch(() => {}));
+            }
+          }
           if (mutableReq.uploadedFiles.length > 0) {
-            await Promise.allSettled(
-              mutableReq.uploadedFiles.map((p: string) =>
-                unlink(p).catch(() => {}),
-              ),
-            );
-            mutableReq.uploadedFiles = [];
+            const paths = mutableReq.uploadedFiles.splice(0);
+            for (const p of paths) {
+              if (p) tasks.push(unlink(p).catch(() => {}));
+            }
+          }
+          if (tasks.length > 0) {
+            await Promise.allSettled(tasks);
           }
         };
       }
@@ -239,8 +382,8 @@ export function useUpload(
         once: true,
       });
 
-      if (!mutableReq.body) mutableReq.body = {};
-      mutableReq.files = {};
+      if (!mutableReq.body) mutableReq.body = Object.create(null);
+      mutableReq.files = Object.create(null);
 
       return new Promise<void>((resolve, reject) => {
         let settled = false;
@@ -261,13 +404,6 @@ export function useUpload(
           (sum: number, config: any) => sum + (config.maxFiles ?? 1),
           0,
         );
-        // Busboy's `fileSize` is a single stream-wide ceiling applied to every
-        // file, so it can only be the largest per-field limit and cannot
-        // enforce a smaller field's limit on its own. The authoritative
-        // per-field limit is enforced by the byte counter in the `data`
-        // handler below, which aborts (and unlinks) the moment a field's own
-        // `config.maxSize` is exceeded — bounding any overshoot to a single
-        // chunk. The Busboy ceiling is kept as a coarse backstop.
         const maxFileSize = Math.max(
           ...Object.values(fileSchema).map((config: any) => config.maxSize),
         );
@@ -281,13 +417,17 @@ export function useUpload(
             fieldSize: 64 * 1024,
           },
         });
-        const fileWrites: Promise<void>[] = [];
 
         busboy.on('file', (fieldname, file, info) => {
           const writeTask = (async () => {
-            let savePath = '';
+            let storedRef: StoredFileRef | null = null;
+            let activeStorage: UploadStorage = defaultStorage;
             try {
-              const config = fileSchema[fieldname];
+              const config =
+                !FORBIDDEN_FIELD_KEYS.has(fieldname) &&
+                Object.prototype.hasOwnProperty.call(fileSchema, fieldname)
+                  ? fileSchema[fieldname]
+                  : undefined;
               if (!config || !mimeMatches(info.mimeType, config.accept)) {
                 file.resume();
                 throw new Error(
@@ -296,7 +436,10 @@ export function useUpload(
                 );
               }
 
-              const safeOriginal = sanitizeFilename(info.filename);
+              activeStorage = config.storage ?? defaultStorage;
+
+              const rawFilename = info.filename ?? 'upload';
+              const safeOriginal = sanitizeFilename(rawFilename);
               let finalName = safeOriginal;
               if (config.rename) {
                 const renamed = await config.rename(
@@ -305,7 +448,10 @@ export function useUpload(
                 );
                 finalName = sanitizeFilename(renamed);
               } else if (!config.preserveOriginalName) {
-                finalName = createGeneratedFilename(safeOriginal);
+                finalName = createGeneratedFilename(
+                  safeOriginal,
+                  info.mimeType,
+                );
               }
 
               const currentCount = (fileCounts.get(fieldname) ?? 0) + 1;
@@ -319,30 +465,117 @@ export function useUpload(
                 );
               }
 
-              // Atomic directory creation — no TOCTOU race between exists-check and mkdir.
-              await ensureDir(config.autoSaveTo);
+              let byteCount = 0;
+              const headChunks: Buffer[] = [];
+              let headBytes = 0;
 
-              savePath = path.join(config.autoSaveTo, finalName);
-              const rootResolved = path.resolve(config.autoSaveTo);
-              const savePathResolved = path.resolve(savePath);
-              if (
-                !savePathResolved.startsWith(rootResolved + path.sep) &&
-                savePathResolved !== rootResolved
-              ) {
-                throw new Error(
-                  `Refusing to write "${finalName}" outside of "${config.autoSaveTo}"`,
-                );
+              let sourceStream: any = file;
+              if (typeof (file as any).pipe === 'function') {
+                const guardedStream = new Transform({
+                  transform(chunk, _encoding, callback) {
+                    const buf = Buffer.isBuffer(chunk)
+                      ? chunk
+                      : Buffer.from(chunk);
+                    byteCount += buf.length;
+                    if (byteCount > config.maxSize) {
+                      callback(
+                        new Error(
+                          `File "${fieldname}" exceeds limit of ${config.maxSize} bytes`,
+                        ),
+                      );
+                      return;
+                    }
+                    if (
+                      config.validateContent !== false &&
+                      headBytes < SNIFF_HEAD_BYTES
+                    ) {
+                      const remaining = SNIFF_HEAD_BYTES - headBytes;
+                      const slice =
+                        buf.length <= remaining
+                          ? buf
+                          : buf.subarray(0, remaining);
+                      headChunks.push(Buffer.from(slice));
+                      headBytes += slice.length;
+                    }
+                    callback(null, buf);
+                  },
+                });
+                file.on('error', (err) => guardedStream.destroy(err));
+                file.pipe(guardedStream);
+                sourceStream = guardedStream;
+              } else {
+                file.on('data', (data: Buffer | string) => {
+                  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+                  byteCount += buf.length;
+                  if (byteCount > config.maxSize) {
+                    file.destroy?.(
+                      new Error(
+                        `File "${fieldname}" exceeds limit of ${config.maxSize} bytes`,
+                      ),
+                    );
+                  }
+                });
               }
 
-              let byteCount = 0;
+              storedRef = await activeStorage.put(sourceStream, {
+                fieldName: fieldname,
+                originalName: rawFilename,
+                savedName: finalName,
+                mimeType: info.mimeType,
+                maxSize: config.maxSize,
+                autoSaveTo: config.autoSaveTo,
+              });
+
+              // If cleanup already ran (e.g. another field/limit rejected or
+              // client aborted while put() was in flight), delete immediately
+              // so this upload is never left behind.
+              if (cleanedUp) {
+                const staleRef = storedRef;
+                storedRef = null;
+                await activeStorage.delete(staleRef).catch(() => {});
+                return;
+              }
+
+              const entry = { storage: activeStorage, ref: storedRef };
+              storedEntries.push(entry);
+              if (storedRef.path) {
+                mutableReq.uploadedFiles.push(storedRef.path);
+              }
+
+              if (config.validateContent !== false) {
+                let head: Buffer;
+                if (headBytes > 0) {
+                  head =
+                    headChunks.length === 1
+                      ? headChunks[0]
+                      : Buffer.concat(headChunks, headBytes);
+                } else if (storedRef.path) {
+                  head = await readFileHead(storedRef.path);
+                } else {
+                  head = Buffer.alloc(0);
+                }
+                validateHeadBuffer(head, config.accept);
+              }
 
               const uploadedFile: UploadedFile = {
-                originalName: info.filename,
+                originalName: rawFilename,
                 savedName: finalName,
-                path: savePath,
-                size: 0,
+                path: storedRef.path,
+                size: storedRef.size || byteCount,
                 mimetype: info.mimeType,
+                ...(storedRef.buffer !== undefined
+                  ? { buffer: storedRef.buffer }
+                  : {}),
+                ...(storedRef.key !== undefined ? { key: storedRef.key } : {}),
+                ...(storedRef.url !== undefined ? { url: storedRef.url } : {}),
+                ...(storedRef.etag !== undefined
+                  ? { etag: storedRef.etag }
+                  : {}),
+                ...(storedRef.metadata !== undefined
+                  ? { metadata: storedRef.metadata }
+                  : {}),
               };
+
               const existing = mutableReq.files[fieldname] as
                 UploadedFile | UploadedFile[] | undefined;
               if (existing === undefined) {
@@ -352,40 +585,18 @@ export function useUpload(
               } else {
                 mutableReq.files[fieldname] = [existing, uploadedFile];
               }
-
-              // Authoritative per-field size enforcement: abort as soon as the
-              // field's own limit is crossed (the catch block unlinks the
-              // partial file). This is what actually caps a small-limit field,
-              // independent of Busboy's stream-wide `fileSize` ceiling.
-              file.on('data', (data) => {
-                byteCount += data.length;
-                if (byteCount > config.maxSize) {
-                  file.destroy(
-                    new Error(
-                      `File "${fieldname}" exceeds limit of ${config.maxSize} bytes`,
-                    ),
-                  );
-                }
-              });
-
-              // Track the path before streaming begins so an aborted request
-              // can remove a partially written file, not only completed ones.
-              mutableReq.uploadedFiles.push(savePath);
-              await pipeline(
-                file,
-                createWriteStream(savePath, { flags: 'wx' }),
-              );
-              uploadedFile.size = byteCount;
-
-              if (config.validateContent !== false) {
-                await validateFileContent(savePath, config.accept);
-              }
             } catch (err) {
               file.resume();
-              if (savePath) {
-                const idx = mutableReq.uploadedFiles.indexOf(savePath);
-                if (idx !== -1) mutableReq.uploadedFiles.splice(idx, 1);
-                await unlink(savePath).catch(() => {});
+              if (storedRef) {
+                const entryIdx = storedEntries.findIndex(
+                  (e) => e.ref === storedRef,
+                );
+                if (entryIdx !== -1) storedEntries.splice(entryIdx, 1);
+                if (storedRef.path) {
+                  const idx = mutableReq.uploadedFiles.indexOf(storedRef.path);
+                  if (idx !== -1) mutableReq.uploadedFiles.splice(idx, 1);
+                }
+                await activeStorage.delete(storedRef).catch(() => {});
               }
               safeReject(err);
             }
@@ -395,6 +606,7 @@ export function useUpload(
         });
 
         busboy.on('field', (name, val) => {
+          if (FORBIDDEN_FIELD_KEYS.has(name)) return;
           mutableReq.body[name] = val;
         });
 

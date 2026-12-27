@@ -1,3 +1,4 @@
+import type { Readable } from 'node:stream';
 import type { HttpResponse as UWSResponse } from 'uWebSockets.js';
 import { fastParseQuery } from './query';
 
@@ -68,20 +69,25 @@ export const simdjsonAvailable = _simdParse !== null;
 export function readBody(
   res: UWSResponse,
   maxSize: number,
-  onAborted: () => void,
+  onAborted?: () => void,
+  registerAbort = true,
 ): Promise<{ raw: Buffer; tooLarge: boolean } | null> {
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
     let totalSize = 0;
     let settled = false;
 
-    res.onAborted(() => {
+    const abortHandler = () => {
       if (!settled) {
         settled = true;
-        onAborted();
+        onAborted?.();
         resolve(null);
       }
-    });
+    };
+
+    if (registerAbort) {
+      res.onAborted(abortHandler);
+    }
 
     res.onData((ab: ArrayBuffer, isLast: boolean) => {
       if (settled) return;
@@ -100,7 +106,7 @@ export function readBody(
       if (isLast) {
         settled = true;
         if (chunks.length === 0) {
-          resolve(null);
+          resolve({ raw: Buffer.alloc(0), tooLarge: false });
         } else if (chunks.length === 1) {
           resolve({ raw: chunks[0], tooLarge: false });
         } else {
@@ -109,6 +115,50 @@ export function readBody(
       }
     });
   });
+}
+
+/**
+ * Pipes uWS incoming chunks directly into a Node `Readable` stream without
+ * buffering the whole payload in RAM (critical for multipart/file uploads).
+ */
+export function pipeUwsBodyToStream(
+  res: UWSResponse,
+  stream: Readable,
+  maxSize: number,
+  onTooLarge: () => void,
+): { abort: () => void } {
+  let totalSize = 0;
+  let ended = false;
+
+  res.onData((ab: ArrayBuffer, isLast: boolean) => {
+    if (ended) return;
+    const chunk = Buffer.from(ab.slice(0));
+    totalSize += chunk.byteLength;
+    if (totalSize > maxSize) {
+      ended = true;
+      onTooLarge();
+      stream.destroy(
+        new Error(`Request body exceeds maxBodySize (${maxSize})`),
+      );
+      return;
+    }
+    if (chunk.byteLength > 0) {
+      stream.push(chunk);
+    }
+    if (isLast) {
+      ended = true;
+      stream.push(null);
+    }
+  });
+
+  return {
+    abort: () => {
+      if (!ended) {
+        ended = true;
+        stream.destroy(new Error('Client aborted request'));
+      }
+    },
+  };
 }
 
 /**
@@ -139,6 +189,87 @@ export function parseBodyBuffer(raw: Buffer, contentType: string): unknown {
 
   // Return raw Buffer — @axiomify/upload or custom handlers consume it.
   return raw;
+}
+
+/**
+ * Callback-based zero-Promise body reader for the hot POST/PUT/PATCH path.
+ *
+ * Single-chunk JSON/form payloads (99%+ of API traffic) decode directly from
+ * uWS's live `ArrayBuffer` inside the synchronous `onData` callback without
+ * allocating a Promise, a `chunks[]` array, or an intermediate `ab.slice(0)`
+ * buffer copy — while still enforcing `maxSize` BEFORE decoding.
+ *
+ * Multi-chunk and binary bodies copy each chunk immediately via `ab.slice(0)`
+ * because uWS reuses the backing memory once `onData` returns.
+ */
+export function readAndParseBodyCallback(
+  res: UWSResponse,
+  maxSize: number,
+  contentType: string,
+  isAborted: () => boolean,
+  onDone: (body: unknown, rawBuf?: Buffer, rawStr?: string) => void,
+  onTooLarge: () => void,
+): void {
+  const isJson = contentType.includes('application/json');
+  const isForm =
+    !isJson && contentType.includes('application/x-www-form-urlencoded');
+
+  let chunks: Buffer[] | null = null;
+  let totalSize = 0;
+  let settled = false;
+
+  res.onData((ab: ArrayBuffer, isLast: boolean) => {
+    if (settled || isAborted()) return;
+
+    const len = ab.byteLength;
+    totalSize += len;
+
+    if (totalSize > maxSize) {
+      settled = true;
+      onTooLarge();
+      return;
+    }
+
+    // Fast path: entire body arrived in a single chunk (common case for JSON/form).
+    if (isLast && chunks === null) {
+      settled = true;
+      if (isJson) {
+        if (len === 0) {
+          onDone(undefined, undefined, '');
+          return;
+        }
+        const str = Buffer.from(ab).toString('utf8');
+        let parsed: unknown;
+        try {
+          parsed = _simdParse !== null ? _simdParse(str) : JSON.parse(str);
+        } catch {
+          parsed = undefined;
+        }
+        onDone(parsed, undefined, str);
+        return;
+      }
+      if (isForm) {
+        const str = len === 0 ? '' : Buffer.from(ab).toString('utf8');
+        onDone(fastParseQuery(str), undefined, str);
+        return;
+      }
+      // Binary / unknown content-type: MUST copy because uWS reuses `ab` after return.
+      const buf = len === 0 ? Buffer.alloc(0) : Buffer.from(ab.slice(0));
+      onDone(buf, buf);
+      return;
+    }
+
+    // Multi-chunk path: copy chunk before uWS reuses the ArrayBuffer.
+    const copy = Buffer.from(ab.slice(0));
+    if (chunks === null) chunks = [copy];
+    else chunks.push(copy);
+
+    if (isLast) {
+      settled = true;
+      const raw = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+      onDone(parseBodyBuffer(raw, contentType), raw);
+    }
+  });
 }
 
 /**

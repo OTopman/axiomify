@@ -161,7 +161,7 @@ export class Router {
       path.startsWith('/') ? 1 : 0,
       method,
       this._sharedAccum,
-      paramsOut ?? {},
+      out,
     );
     if (match) return match;
 

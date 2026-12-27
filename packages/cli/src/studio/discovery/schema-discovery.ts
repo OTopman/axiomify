@@ -19,7 +19,11 @@ function zodToJsonSchemaSafe(schema: any): Record<string, unknown> | undefined {
   // Zod v4 native path — toJSONSchema() is an instance method.
   if (typeof schema.toJSONSchema === 'function') {
     try {
-      const full = schema.toJSONSchema({ target: 'openApi3_1' });
+      const full = schema.toJSONSchema({
+        target: 'openApi3_1',
+        io: 'input',
+        unrepresentable: 'any',
+      });
       const { $schema: _dropped, ...rest } = full as Record<string, unknown>;
       return rest;
     } catch {

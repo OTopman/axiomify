@@ -9,16 +9,17 @@
  * - Default port 4399; falls back to a random available port if busy
  * - CORS headers allow any origin (Studio is a local dev tool)
  */
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { existsSync, promises as fsPromises, readFileSync } from 'node:fs';
 import {
   createServer,
   type IncomingMessage,
   type Server,
   type ServerResponse,
 } from 'node:http';
+import { extname, join, normalize, resolve, sep } from 'node:path';
 import { URL } from 'node:url';
-import { existsSync, promises as fsPromises, readFileSync } from 'node:fs';
-import { join, extname, sep, resolve, normalize } from 'node:path';
-import { StudioRouter, type StudioRouteHandler } from './router';
+import { StudioRouter } from './router';
 
 export interface StudioServerOptions {
   /** Port to listen on. Falls back to random available port if busy. */
@@ -98,23 +99,57 @@ export function validateStudioBundle(directory: string): boolean {
  * the primary defense that prevents a page the developer merely visits from
  * driving Studio's privileged endpoints.
  */
+const LOCAL_ORIGIN_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+export function isAllowedLocalOrigin(
+  origin: string | undefined,
+): string | null {
+  if (!origin) return null;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    if (!LOCAL_ORIGIN_HOSTS.has(parsed.hostname.toLowerCase())) {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
 export function isLoopbackHost(hostHeader: string | undefined): boolean {
   if (!hostHeader) return false;
-  // Strip port (handle IPv6 bracket form `[::1]:4399`).
-  let hostname = hostHeader.trim();
+  let hostname = hostHeader.trim().toLowerCase();
   if (hostname.startsWith('[')) {
-    hostname = hostname.slice(1, hostname.indexOf(']'));
-  } else {
-    hostname = hostname.split(':')[0];
+    const closeIdx = hostname.indexOf(']');
+    if (closeIdx === -1) return false;
+    hostname = hostname.slice(1, closeIdx);
+  } else if (hostname !== '::1') {
+    const colonIdx = hostname.indexOf(':');
+    if (colonIdx !== -1) {
+      hostname = hostname.slice(0, colonIdx);
+    }
   }
-  hostname = hostname.toLowerCase();
   return (
-    hostname === 'localhost' ||
-    hostname === '127.0.0.1' ||
-    hostname === '::1' ||
-    hostname === '0.0.0.0'
+    hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1'
   );
 }
+
+export function timingSafeTokenEqual(
+  supplied: string,
+  expected: string,
+): boolean {
+  if (typeof supplied !== 'string' || typeof expected !== 'string') {
+    return false;
+  }
+  const a = createHash('sha256').update(supplied, 'utf8').digest();
+  const b = createHash('sha256').update(expected, 'utf8').digest();
+  return timingSafeEqual(a, b);
+}
+
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
 
 /**
  * Helper to send a JSON response with standard headers.
@@ -125,35 +160,56 @@ export function sendJson(
   statusCode = 200,
 ): void {
   const req = (res as any).req;
-  const origin = req?.headers?.origin;
-  const isLocal =
-    origin &&
-    (origin.startsWith('http://localhost:') ||
-      origin.startsWith('http://127.0.0.1:') ||
-      origin === 'http://localhost' ||
-      origin === 'http://127.0.0.1');
-  const corsOrigin = isLocal ? origin : 'http://localhost:4399';
+  const allowedOrigin = isAllowedLocalOrigin(req?.headers?.origin);
   const body = JSON.stringify(data, (_, v) =>
     typeof v === 'bigint' ? v.toString() : v,
   );
-  res.writeHead(statusCode, {
+  const headers: Record<string, string | number> = {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
     'Cache-Control': 'no-store',
-    'Access-Control-Allow-Origin': corsOrigin,
-  });
+    Vary: 'Origin',
+  };
+  if (allowedOrigin) {
+    headers['Access-Control-Allow-Origin'] = allowedOrigin;
+  }
+  res.writeHead(statusCode, headers);
   res.end(body);
 }
 
 /**
- * Helper to read the request body as a string.
+ * Helper to read the request body as a string (bounded to MAX_BODY_BYTES).
  */
-export function readBody(req: IncomingMessage): Promise<string> {
+export function readBody(
+  req: IncomingMessage,
+  maxBytes = MAX_BODY_BYTES,
+): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
-    req.on('data', (chunk: Buffer) => chunks.push(chunk));
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    req.on('error', reject);
+    let totalBytes = 0;
+    let settled = false;
+    req.on('data', (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        settled = true;
+        req.destroy();
+        reject(new Error('Request body too large'));
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
@@ -171,6 +227,7 @@ export function createStudioServer(options: StudioServerOptions): Server {
   const pathsToTry = [
     join(__dirname, '../ui-dist'),
     join(__dirname, '../../ui-dist'),
+    join(__dirname, '../../../ui-dist'),
     join(__dirname, '../../../../ui-dist'),
   ];
   let uiDistPath = '';
@@ -183,14 +240,6 @@ export function createStudioServer(options: StudioServerOptions): Server {
 
   const server = createServer(
     async (req: IncomingMessage, res: ServerResponse) => {
-      // Parse the request URL.
-      const parsedUrl = new URL(
-        req.url ?? '/',
-        `http://${req.headers.host ?? 'localhost'}`,
-      );
-      const pathname = parsedUrl.pathname;
-      const method = (req.method ?? 'GET').toUpperCase();
-
       // ── Anti-DNS-rebinding: reject non-loopback Host headers ────────────
       // Studio listens on 127.0.0.1 only; any request whose Host is not a
       // loopback name is either misrouted or a DNS-rebinding attempt.
@@ -200,23 +249,34 @@ export function createStudioServer(options: StudioServerOptions): Server {
         return;
       }
 
+      // Parse the request URL safely after validating Host.
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(
+          req.url ?? '/',
+          `http://${req.headers.host ?? 'localhost'}`,
+        );
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Bad Request: invalid URL');
+        return;
+      }
+      const pathname = parsedUrl.pathname;
+      const method = (req.method ?? 'GET').toUpperCase();
+
       // ── CORS preflight ──────────────────────────────────────────────────
       if (method === 'OPTIONS') {
-        const origin = req.headers.origin;
-        const isLocal =
-          origin &&
-          (origin.startsWith('http://localhost:') ||
-            origin.startsWith('http://127.0.0.1:') ||
-            origin === 'http://localhost' ||
-            origin === 'http://127.0.0.1');
-        res.writeHead(204, {
-          'Access-Control-Allow-Origin': isLocal
-            ? origin
-            : 'http://localhost:4399',
+        const allowedOrigin = isAllowedLocalOrigin(req.headers.origin);
+        const headers: Record<string, string> = {
           'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
           'Access-Control-Allow-Headers': 'Content-Type, Authorization',
           'Access-Control-Max-Age': '86400',
-        });
+          Vary: 'Origin',
+        };
+        if (allowedOrigin) {
+          headers['Access-Control-Allow-Origin'] = allowedOrigin;
+        }
+        res.writeHead(204, headers);
         res.end();
         return;
       }
@@ -233,11 +293,7 @@ export function createStudioServer(options: StudioServerOptions): Server {
           const suppliedToken = authHeader?.startsWith('Bearer ')
             ? authHeader.substring(7)
             : '';
-          // Fallback: accept token from query parameter (for browser navigations
-          // like export downloads where no Authorization header is sent).
-          const queryToken =
-            suppliedToken || parsedUrl.searchParams.get('token') || '';
-          if (queryToken !== options.token) {
+          if (!timingSafeTokenEqual(suppliedToken, options.token)) {
             sendJson(
               res,
               {
@@ -289,26 +345,25 @@ export function createStudioServer(options: StudioServerOptions): Server {
             const contentType = MIME_TYPES[ext] || 'application/octet-stream';
             try {
               const data = await fsPromises.readFile(resolvedPath);
-              const origin = req.headers.origin;
-              const isLocal =
-                origin &&
-                (origin.startsWith('http://localhost:') ||
-                  origin.startsWith('http://127.0.0.1:') ||
-                  origin === 'http://localhost' ||
-                  origin === 'http://127.0.0.1');
-              res.writeHead(200, {
+              const allowedOrigin = isAllowedLocalOrigin(req.headers.origin);
+              const staticHeaders: Record<string, string | number> = {
                 'Content-Type': contentType,
                 'Content-Length': data.length,
                 'Cache-Control': 'no-cache',
-                'Access-Control-Allow-Origin': isLocal
-                  ? origin
-                  : 'http://localhost:4399',
-              });
+                Vary: 'Origin',
+              };
+              if (allowedOrigin) {
+                staticHeaders['Access-Control-Allow-Origin'] = allowedOrigin;
+              }
+              res.writeHead(200, staticHeaders);
               res.end(data);
               return;
-            } catch (err) {
-              res.writeHead(500);
-              res.end(`Internal Server Error: ${String(err)}`);
+            } catch {
+              res.writeHead(500, {
+                'Content-Type': 'text/plain; charset=utf-8',
+                'Cache-Control': 'no-store',
+              });
+              res.end('Internal Server Error');
               return;
             }
           }

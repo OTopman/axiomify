@@ -4,6 +4,9 @@ import { Readable } from 'node:stream';
 import { StudioRouter } from '../../src/studio/server/router';
 import {
   createStudioServer,
+  isAllowedLocalOrigin,
+  isLoopbackHost,
+  readBody,
   validateStudioBundle,
 } from '../../src/studio/server/http-server';
 import { registerStudioApi } from '../../src/studio/api';
@@ -1347,15 +1350,23 @@ describe('Studio Server & Router', () => {
         message: 'Valid Access Token is required.',
       });
 
-      // 2. With invalid token, should fail with 401 Unauthorized
+      // 2. With invalid token or query param token, should fail with 401 Unauthorized
       const resBadToken = await fetch(
         `http://127.0.0.1:${port}/__studio/api/export/html?token=bad`,
       );
       expect(resBadToken.status).toBe(401);
 
-      // 3. With valid token (query param), should succeed with 200
-      const resOkToken = await fetch(
+      const resQueryTokenRejected = await fetch(
         `http://127.0.0.1:${port}/__studio/api/export/html?token=${token}`,
+      );
+      expect(resQueryTokenRejected.status).toBe(401);
+
+      // 3. With valid Bearer token, should succeed with 200
+      const resOkToken = await fetch(
+        `http://127.0.0.1:${port}/__studio/api/export/html`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+        },
       );
       expect(resOkToken.status).toBe(200);
       const text = await resOkToken.text();
@@ -1467,5 +1478,25 @@ describe('Studio Server & Router', () => {
     } finally {
       server.close();
     }
+  });
+
+  it('rejects 0.0.0.0 Host, rejects evil localhost-prefix origins, and caps readBody size', async () => {
+    expect(isLoopbackHost('0.0.0.0')).toBe(false);
+    expect(isLoopbackHost('0.0.0.0:4399')).toBe(false);
+    expect(isLoopbackHost('127.0.0.1:4399')).toBe(true);
+    expect(isLoopbackHost('[::1]:4399')).toBe(true);
+    expect(isLoopbackHost('::1')).toBe(true);
+
+    expect(isAllowedLocalOrigin('http://localhost.evil.com')).toBeNull();
+    expect(isAllowedLocalOrigin('null')).toBeNull();
+    expect(isAllowedLocalOrigin('http://[::1]:5173')).toBe('http://[::1]:5173');
+    expect(isAllowedLocalOrigin('http://127.0.0.1:4399')).toBe(
+      'http://127.0.0.1:4399',
+    );
+
+    const oversized = Readable.from([Buffer.alloc(32, 'a')]);
+    await expect(readBody(oversized as any, 16)).rejects.toThrow(
+      'Request body too large',
+    );
   });
 });

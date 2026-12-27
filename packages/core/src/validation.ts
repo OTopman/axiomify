@@ -2,68 +2,113 @@ import type { ZodTypeAny } from 'zod';
 import { defaultLogger, type AxiomifyLogger } from './internal';
 import type { AxiomifyRequest, RouteSchema } from './types';
 
-// ─── AJV 2020-12 (bundled with ajv@^8) ───────────────────────────────────────
-// ajv/dist/2020 supports the JSON Schema 2020-12 dialect, which is exactly what
-// Zod v4's `z.toJSONSchema()` emits. The import is wrapped in try/catch so the
-// module degrades gracefully when ajv is not installed.
+// ─── AJV 2020-12 (lazily loaded on first schema compile) ──────────────────────
+// Deferring require('ajv/dist/2020') and require('ajv-formats') until the first
+// route with a schema is compiled avoids ~80–120 ms cold-start latency and
+// ~12 MB idle RSS for apps that don't register schemas, while keeping graceful
+// Zod-only fallback when ajv is absent.
 
-type AjvClass = {
-  new (opts: Record<string, unknown>): {
-    compile: (schema: object) => ((data: unknown) => boolean) & {
-      errors?: Array<{
-        instancePath: string;
-        keyword: string;
-        message?: string;
-      }> | null;
-    };
-  };
+type AjvValidateFn = ((data: unknown) => boolean) & {
+  errors?: Array<{
+    instancePath: string;
+    keyword: string;
+    message?: string;
+  }> | null;
 };
 
+type AjvInstance = {
+  compile: (schema: object) => AjvValidateFn;
+};
+
+type AjvClass = {
+  new (opts: Record<string, unknown>): AjvInstance;
+};
+
+let _ajvLoaded = false;
 let Ajv2020: AjvClass | null = null;
 let addAjvFormats: ((ajv: unknown) => void) | null = null;
-try {
-  // AJV ships the 2020-12 dialect in its dist directory since v8.6.0.
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const mod = require('ajv/dist/2020');
-  Ajv2020 = mod.default ?? mod;
-} catch {
-  /* fall back to Zod only */
-}
-try {
-  // JSON Schema formats are deliberately a separate AJV package. Registering
-  // them makes OpenAPI's standard `format: email`, `uuid`, `date-time`, etc.
-  // both validate correctly and compile without noisy unknown-format warnings.
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const mod = require('ajv-formats');
-  addAjvFormats = mod.default ?? mod;
-} catch {
-  /* formats are optional only for the Zod-only fallback */
+
+function loadAjvModules(): void {
+  if (_ajvLoaded) return;
+  _ajvLoaded = true;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const mod = require('ajv/dist/2020');
+    Ajv2020 = mod.default ?? mod;
+  } catch {
+    Ajv2020 = null;
+  }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const mod = require('ajv-formats');
+    addAjvFormats = mod.default ?? mod;
+  } catch {
+    addAjvFormats = null;
+  }
 }
 
 // Lazily constructed — one instance per process, shared across all routes.
-let _ajv: ReturnType<AjvClass['prototype']['compile']> extends never
-  ? never
-  : InstanceType<AjvClass> | null = null;
-function getAjv() {
+let _ajv: AjvInstance | null = null;
+let _ajvStrip: AjvInstance | null = null;
+
+function createAjvInstance(removeAdditional: boolean): AjvInstance | null {
+  loadAjvModules();
   if (!Ajv2020) return null;
-  if (!_ajv) {
-    _ajv = new Ajv2020({
-      strict: false, // permits keywords from zod-to-json-schema / z.toJSONSchema
-      allErrors: true, // collect all field errors in a single pass
-      coerceTypes: false, // never coerce — Zod handles type coercion in transforms
-    });
-    // Keep validation functional if a consumer has an incompatible custom AJV
-    // implementation; production installs declare ajv-formats directly.
-    try {
-      addAjvFormats?.(_ajv);
-    } catch {
-      /* validation falls back to AJV's configured behaviour */
-    }
+  const instance = new Ajv2020({
+    strict: false, // permits keywords from zod-to-json-schema / z.toJSONSchema
+    allErrors: true, // collect all field errors in a single pass
+    coerceTypes: false, // never auto-coerce — controlled preCoerce handles strings
+    ...(removeAdditional ? { removeAdditional: true } : {}),
+  });
+  try {
+    addAjvFormats?.(instance);
+  } catch {
+    /* validation falls back to AJV's configured behaviour */
   }
+  return instance;
+}
+
+function getAjv(): AjvInstance | null {
+  if (!_ajv) _ajv = createAjvInstance(false);
   return _ajv;
 }
 
-// ─── Error class ──────────────────────────────────────────────────────────────
+function getAjvStrip(): AjvInstance | null {
+  if (!_ajvStrip) _ajvStrip = createAjvInstance(true);
+  return _ajvStrip;
+}
+
+// ─── Error formatting & class ─────────────────────────────────────────────────
+
+export interface ValidationFailure {
+  readonly statusCode: number;
+  readonly message: string;
+  readonly errors: Record<string, Record<string, string>>;
+}
+
+export function formatValidationMessage(
+  message: string,
+  errors: Record<string, Record<string, string>>,
+): string {
+  if (
+    (message === 'Request validation failed' ||
+      message === 'Response validation failed') &&
+    errors
+  ) {
+    const parts: string[] = [];
+    for (const [location, fieldErrors] of Object.entries(errors)) {
+      if (fieldErrors && typeof fieldErrors === 'object') {
+        for (const [field, msg] of Object.entries(fieldErrors)) {
+          parts.push(`${location}.${field} (${msg})`);
+        }
+      }
+    }
+    if (parts.length > 0) {
+      return `Validation failed: ${parts.join(', ')}`;
+    }
+  }
+  return message;
+}
 
 export class ValidationError extends Error {
   public readonly errors: Record<string, Record<string, string>>;
@@ -74,25 +119,7 @@ export class ValidationError extends Error {
     errors: Record<string, Record<string, string>>,
     statusCode = 400,
   ) {
-    let finalMessage = message;
-    if (
-      (message === 'Request validation failed' ||
-        message === 'Response validation failed') &&
-      errors
-    ) {
-      const parts: string[] = [];
-      for (const [location, fieldErrors] of Object.entries(errors)) {
-        if (fieldErrors && typeof fieldErrors === 'object') {
-          for (const [field, msg] of Object.entries(fieldErrors)) {
-            parts.push(`${location}.${field} (${msg})`);
-          }
-        }
-      }
-      if (parts.length > 0) {
-        finalMessage = `Validation failed: ${parts.join(', ')}`;
-      }
-    }
-    super(finalMessage);
+    super(formatValidationMessage(message, errors));
     this.name = 'ValidationError';
     this.errors = errors;
     this.statusCode = statusCode;
@@ -110,73 +137,104 @@ function isZodSchema(value: unknown): value is ZodTypeAny {
 }
 
 // ─── Type coercion ────────────────────────────────────────────────────────────
-// HTTP query strings and URL params always arrive as strings. When a schema
-// declares `z.number()` the raw value `"5"` should be coerced to `5`, not
-// rejected. This pre-coercion step walks the JSON Schema and converts string
-// values to the expected type *before* AJV or Zod sees them. Non-castable
-// values (e.g. `"abc"` for a number field) are left as-is so the downstream
-// validator can produce a proper error.
+// Precomputed coercion plan eliminates Object.keys() / full-schema walks on
+// hot JSON bodies. For JSON bodies, AJV validates first; preCoerce runs ONLY
+// when AJV fails and the schema actually declares coercible number/boolean
+// fields, and returns a boolean indicating whether any value was coerced so
+// invalid payloads skip a redundant second AJV pass.
 
-/**
- * Recursively coerces string values in `data` to the types declared in
- * `jsonSchema`. Mutates `data` in place for performance (objects are
- * already ephemeral per-request).
- *
- * Supported coercions:
- *   - string → number / integer  (via `Number()`, rejects NaN)
- *   - string → boolean           (`"true"` → true, `"false"` → false)
- *   - arrays of the above
- */
-function preCoerce(
+type CoerceNode =
+  | { kind: 'number' }
+  | { kind: 'boolean' }
+  | { kind: 'array'; item: CoerceNode }
+  | { kind: 'object'; props: Array<[string, CoerceNode]> };
+
+function buildCoercePlan(
+  jsonSchema: Record<string, unknown> | null | undefined,
+): CoerceNode | null {
+  if (!jsonSchema || typeof jsonSchema !== 'object') return null;
+
+  const schemaType = jsonSchema.type as string | string[] | undefined;
+  const targetType = Array.isArray(schemaType) ? schemaType[0] : schemaType;
+
+  if (targetType === 'number' || targetType === 'integer') {
+    return { kind: 'number' };
+  }
+  if (targetType === 'boolean') {
+    return { kind: 'boolean' };
+  }
+  if (targetType === 'array') {
+    const itemPlan = buildCoercePlan(
+      jsonSchema.items as Record<string, unknown> | undefined,
+    );
+    return itemPlan ? { kind: 'array', item: itemPlan } : null;
+  }
+  if (targetType === 'object' && jsonSchema.properties) {
+    const properties = jsonSchema.properties as Record<
+      string,
+      Record<string, unknown>
+    >;
+    const props: Array<[string, CoerceNode]> = [];
+    for (const key of Object.keys(properties)) {
+      const child = buildCoercePlan(properties[key]);
+      if (child) props.push([key, child]);
+    }
+    return props.length > 0 ? { kind: 'object', props } : null;
+  }
+  return null;
+}
+
+function applyCoercePlan(
   data: unknown,
-  jsonSchema: Record<string, unknown>,
+  plan: CoerceNode,
+  state: { changed: boolean },
 ): unknown {
   if (data === null || data === undefined) return data;
 
-  const schemaType = jsonSchema.type as string | string[] | undefined;
-
-  // ── Scalar coercion ──────────────────────────────────────────────────────
-  if (typeof data === 'string') {
-    const targetType = Array.isArray(schemaType) ? schemaType[0] : schemaType;
-    if (targetType === 'number' || targetType === 'integer') {
+  if (plan.kind === 'number') {
+    if (typeof data === 'string' && data.trim() !== '') {
       const n = Number(data);
-      if (!Number.isNaN(n) && data.trim() !== '') return n;
-      return data; // leave as-is — validator will reject
-    }
-    if (targetType === 'boolean') {
-      if (data === 'true') return true;
-      if (data === 'false') return false;
-      return data; // leave as-is
+      if (!Number.isNaN(n)) {
+        state.changed = true;
+        return n;
+      }
     }
     return data;
   }
 
-  // ── Array coercion ───────────────────────────────────────────────────────
-  if (Array.isArray(data)) {
-    const itemSchema = jsonSchema.items as Record<string, unknown> | undefined;
-    if (itemSchema) {
+  if (plan.kind === 'boolean') {
+    if (data === 'true') {
+      state.changed = true;
+      return true;
+    }
+    if (data === 'false') {
+      state.changed = true;
+      return false;
+    }
+    return data;
+  }
+
+  if (plan.kind === 'array') {
+    if (Array.isArray(data)) {
+      const itemPlan = plan.item;
       for (let i = 0; i < data.length; i++) {
-        data[i] = preCoerce(data[i], itemSchema);
+        data[i] = applyCoercePlan(data[i], itemPlan, state);
       }
     }
     return data;
   }
 
-  // ── Object coercion (recurse into properties) ────────────────────────────
-  if (typeof data === 'object') {
-    const properties = jsonSchema.properties as
-      Record<string, Record<string, unknown>> | undefined;
-    if (properties) {
-      const obj = data as Record<string, unknown>;
-      for (const key of Object.keys(obj)) {
-        if (properties[key]) {
-          obj[key] = preCoerce(obj[key], properties[key]);
-        }
+  // object
+  if (typeof data === 'object' && !Array.isArray(data)) {
+    const obj = data as Record<string, unknown>;
+    const props = plan.props;
+    for (let i = 0; i < props.length; i++) {
+      const key = props[i][0];
+      if (key in obj) {
+        obj[key] = applyCoercePlan(obj[key], props[i][1], state);
       }
     }
-    return data;
   }
-
   return data;
 }
 
@@ -188,14 +246,12 @@ type ValidateFunction = (data: unknown) => {
   errors?: Record<string, string>;
 };
 
-// ─── JSON Schema extraction ───────────────────────────────────────────────────
+// ─── JSON Schema extraction & pure-structural analysis ────────────────────────
 
-// A schema we can duck-type. Zod v4 ships `toJSONSchema()` as an instance
-// method; Zod v3 does not. We isolate the unsafe cast in one place rather
-// than `as unknown as <inline-type>` at every call site.
 interface ZodV4Schema {
   toJSONSchema(options?: { io?: 'input' | 'output' }): object;
 }
+
 function asZodV4(schema: ZodTypeAny): ZodV4Schema | null {
   const candidate = schema as unknown as { toJSONSchema?: unknown };
   return candidate && typeof candidate.toJSONSchema === 'function'
@@ -203,18 +259,8 @@ function asZodV4(schema: ZodTypeAny): ZodV4Schema | null {
     : null;
 }
 
-/**
- * Version-safe helper that reads Zod's internal schema descriptor
- * without crashing when internal field names change between minor versions.
- *
- * Zod v4 uses `.def`; Zod v3 uses `._def`. This helper abstracts that so
- * `isStrictZodObject` and `isPassthroughZodObject` don't couple to a
- * specific naming convention — if Zod renames these again, only this
- * one function needs updating.
- */
 function safeZodDef(schema: any): Record<string, any> {
   if (!schema || typeof schema !== 'object') return {};
-  // Prefer .def (Zod v4), fall back to ._def (Zod v3)
   const d = schema.def ?? schema._def;
   if (!d || typeof d !== 'object') return {};
   return d;
@@ -222,9 +268,7 @@ function safeZodDef(schema: any): Record<string, any> {
 
 function isStrictZodObject(schema: any): boolean {
   const d = safeZodDef(schema);
-  // Zod v3: unknownKeys === 'strict'
   if (d.unknownKeys === 'strict') return true;
-  // Zod v4: catchall type is 'never'
   if (d.catchall?.type === 'never' || d.catchall?.typeName === 'ZodNever')
     return true;
   return false;
@@ -232,9 +276,7 @@ function isStrictZodObject(schema: any): boolean {
 
 function isPassthroughZodObject(schema: any): boolean {
   const d = safeZodDef(schema);
-  // Zod v3: unknownKeys === 'passthrough'
   if (d.unknownKeys === 'passthrough') return true;
-  // Zod v4: catchall type is 'unknown'
   if (d.catchall?.type === 'unknown' || d.catchall?.typeName === 'ZodUnknown')
     return true;
   return false;
@@ -243,13 +285,11 @@ function isPassthroughZodObject(schema: any): boolean {
 function isZodObject(schema: any): boolean {
   const d = safeZodDef(schema);
   const typeName = schema?.constructor?.name || d.typeName || d.type;
-  if (
+  return (
     typeName === 'ZodObject' ||
     d.typeName === 'ZodObject' ||
     d.type === 'object'
-  )
-    return true;
-  return false;
+  );
 }
 
 function unwrapZodSchema(schema: any): any {
@@ -268,6 +308,133 @@ function unwrapZodSchema(schema: any): any {
     return unwrapZodSchema(d.schema);
   }
   return schema;
+}
+
+const PURE_STRING_CHECKS = new Set([
+  'min_length',
+  'max_length',
+  'length_equals',
+  'string_format',
+]);
+const PURE_STRING_FORMATS = new Set([
+  'email',
+  'uuid',
+  'url',
+  'regex',
+  'starts_with',
+  'ends_with',
+  'includes',
+  'date',
+  'time',
+  'datetime',
+  'ipv4',
+  'ipv6',
+]);
+const PURE_NUMBER_CHECKS = new Set([
+  'number_format',
+  'greater_than',
+  'less_than',
+  'multiple_of',
+]);
+const PURE_ARRAY_CHECKS = new Set([
+  'min_length',
+  'max_length',
+  'length_equals',
+]);
+
+type StructuralMode = 'strip' | 'strict' | 'none';
+
+/**
+ * Conservatively determines whether a Zod v4 schema can be validated in a
+ * single compiled AJV pass with 100% identical runtime semantics (including
+ * unknown-property stripping or strict rejection), avoiding a redundant
+ * second `schema.parse()` pass on valid requests.
+ *
+ * Fail-safe allowlist: returns `'none'` for any `.transform()`, `.pipe()`,
+ * `.refine()`, `.superRefine()`, `.default()`, `.catch()`, `.trim()`,
+ * `.toLowerCase()` (`overwrite`), `z.coerce.*`, unions/intersections,
+ * passthrough/custom-catchall objects, Zod v3 schemas, or custom mocks.
+ */
+function analyzePureStructuralZod(
+  schema: any,
+  expectedMode?: 'strip' | 'strict',
+): StructuralMode {
+  if (!schema || typeof schema !== 'object') return 'none';
+  // Must be a real Zod v4 schema (has `.def` and `.toJSONSchema`)
+  const d = schema.def;
+  if (
+    !d ||
+    typeof d !== 'object' ||
+    typeof schema.toJSONSchema !== 'function'
+  ) {
+    return 'none';
+  }
+  if (d.coerce === true) return 'none';
+
+  const type = d.type;
+  const checks: any[] = Array.isArray(d.checks) ? d.checks : [];
+
+  if (type === 'string') {
+    for (let i = 0; i < checks.length; i++) {
+      const cdef = checks[i]?._zod?.def ?? checks[i]?.def;
+      if (!cdef || !PURE_STRING_CHECKS.has(cdef.check)) return 'none';
+      if (
+        cdef.check === 'string_format' &&
+        !PURE_STRING_FORMATS.has(cdef.format)
+      ) {
+        return 'none';
+      }
+    }
+    return expectedMode ?? 'strip';
+  }
+
+  if (type === 'number') {
+    for (let i = 0; i < checks.length; i++) {
+      const cdef = checks[i]?._zod?.def ?? checks[i]?.def;
+      if (!cdef || !PURE_NUMBER_CHECKS.has(cdef.check)) return 'none';
+    }
+    return expectedMode ?? 'strip';
+  }
+
+  if (type === 'boolean' || type === 'enum' || type === 'literal') {
+    return checks.length === 0 ? (expectedMode ?? 'strip') : 'none';
+  }
+
+  if (type === 'optional' || type === 'nullable') {
+    if (checks.length > 0) return 'none';
+    return analyzePureStructuralZod(d.innerType, expectedMode);
+  }
+
+  if (type === 'array') {
+    for (let i = 0; i < checks.length; i++) {
+      const cdef = checks[i]?._zod?.def ?? checks[i]?.def;
+      if (!cdef || !PURE_ARRAY_CHECKS.has(cdef.check)) return 'none';
+    }
+    return analyzePureStructuralZod(d.element, expectedMode);
+  }
+
+  if (type === 'object') {
+    if (checks.length > 0) return 'none';
+    const strict = isStrictZodObject(schema);
+    const passthrough = isPassthroughZodObject(schema);
+    if (passthrough) return 'none';
+    // Reject arbitrary custom catchall schemas
+    if (d.catchall && !strict) return 'none';
+
+    const mode: 'strip' | 'strict' = strict ? 'strict' : 'strip';
+    if (expectedMode && expectedMode !== mode) return 'none';
+
+    const shape = typeof d.shape === 'function' ? d.shape() : d.shape;
+    if (!shape || typeof shape !== 'object') return 'none';
+    for (const key of Object.keys(shape)) {
+      if (analyzePureStructuralZod(shape[key], mode) === 'none') {
+        return 'none';
+      }
+    }
+    return mode;
+  }
+
+  return 'none';
 }
 
 function adjustAdditionalProperties(jsonSchema: any, zodSchema: any): void {
@@ -299,7 +466,6 @@ function adjustAdditionalProperties(jsonSchema: any, zodSchema: any): void {
     return;
   }
 
-  // 2. Handle object schemas
   if (isZodObject(unwrapped)) {
     const strict = isStrictZodObject(unwrapped);
     const passthrough = isPassthroughZodObject(unwrapped);
@@ -341,163 +507,195 @@ function adjustAdditionalProperties(jsonSchema: any, zodSchema: any): void {
 }
 
 /**
- * Extracts the JSON Schema from a Zod schema. Tries Zod v4's built-in
- * `toJSONSchema()` first, then falls back to `zod-to-json-schema`.
- * Returns `null` if neither is available.
- *
- * `io` matters for `.default()` fields: with Zod's default (`'output'`),
- * defaulted fields are `required` — correct for handler-produced response
- * data, but wrong for request input, where the whole point of a default is
- * that the client may omit the field. Request-side validators must pass
- * `'input'` or AJV's fast-rejection path 400s bodies that Zod would accept.
+ * Ensures `additionalProperties: false` is set on every object schema in the
+ * JSON Schema tree so AJV `removeAdditional: true` strips unknown keys at all
+ * nesting depths identically to Zod's default strip behavior.
  */
-function extractJsonSchema(
+function enforceStripAdditionalProperties(jsonSchema: any): void {
+  if (!jsonSchema || typeof jsonSchema !== 'object') return;
+  if (jsonSchema.type === 'object' && jsonSchema.properties) {
+    jsonSchema.additionalProperties = false;
+    for (const key of Object.keys(jsonSchema.properties)) {
+      enforceStripAdditionalProperties(jsonSchema.properties[key]);
+    }
+  } else if (jsonSchema.type === 'array' && jsonSchema.items) {
+    enforceStripAdditionalProperties(jsonSchema.items);
+  }
+}
+
+function extractRawJsonSchema(
   schema: ZodTypeAny,
   io: 'input' | 'output',
 ): object | null {
   const v4 = asZodV4(schema);
-  let jsonSchema: object | null = null;
   if (v4) {
     try {
-      jsonSchema = v4.toJSONSchema({ io });
+      return v4.toJSONSchema({ io });
     } catch {
-      jsonSchema = null;
+      /* fall through to zod-to-json-schema */
     }
   }
-  if (!jsonSchema) {
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const { zodToJsonSchema } = require('zod-to-json-schema');
-      jsonSchema = zodToJsonSchema(schema, {
-        target: 'jsonSchema7',
-        $refStrategy: 'none',
-      });
-    } catch {
-      jsonSchema = null;
-    }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { zodToJsonSchema } = require('zod-to-json-schema');
+    return zodToJsonSchema(schema, {
+      target: 'jsonSchema7',
+      $refStrategy: 'none',
+    });
+  } catch {
+    return null;
   }
+}
 
-  if (jsonSchema) {
-    adjustAdditionalProperties(jsonSchema, schema);
+function formatAjvErrors(ajvValidate: AjvValidateFn): Record<string, string> {
+  const errors: Record<string, string> = {};
+  const list = ajvValidate.errors;
+  if (!list) return errors;
+  for (let i = 0; i < list.length; i++) {
+    const err = list[i];
+    const ip = err.instancePath;
+    const path = ip.length === 0 ? '_root' : ip.slice(1).replace(/\//g, '.');
+    const isRootMissing =
+      ip === '' && (err.keyword === 'type' || err.keyword === 'required');
+    errors[path] = isRootMissing
+      ? 'The request body is missing or empty'
+      : (err.message ?? 'Invalid value');
   }
-  return jsonSchema;
+  return errors;
 }
 
 // ─── Validator source hint ────────────────────────────────────────────────────
-// Tells `buildValidator` where the data originates so it can apply the right
-// coercion strategy. Query and params always arrive as strings from the HTTP
-// layer; body may contain mixed types from JSON parsing.
 
 type ValidatorSource = 'body' | 'query' | 'params' | 'response';
 
 // ─── Validator factory ────────────────────────────────────────────────────────
 
-/**
- * Builds the fastest correct validator for a Zod schema.
- *
- * **Coercion strategy by source:**
- *
- *   `query` / `params` — HTTP always delivers strings. Pre-coerce string values
- *   to the type declared in the JSON Schema (string → number, string → boolean)
- *   before Zod parses. Uses Zod-only path (no AJV) since schemas are small and
- *   Zod handles coercion natively via `.coerce.*` or after pre-coercion.
- *
- *   `body` — JSON parsing usually preserves types, but HTML forms and some
- *   clients send strings. Pre-coerce before AJV's fast-rejection filter, then
- *   Zod parse for transforms/defaults.
- *
- *   `response` — No coercion. Response data comes from the handler, not HTTP.
- *
- * When `ajv` is installed (it usually is — it's a transitive dep of many tools):
- *
- *   Startup  : z.toJSONSchema(schema) → AJV.compile()     [happens once]
- *   Request  : preCoerce(data)  →  ajvValidate(data)      [0.06µs/call]
- *              If invalid → format AJV errors             [~428x faster than Zod on invalid]
- *              If valid → schema.parse() for transforms   [applies .default(), .transform(), .coerce.*]
- *
- * When `ajv` is NOT installed, falls back to Zod `safeParse` (correct, ~1.6x slower).
- */
 function buildValidator(
   schema: ZodTypeAny,
   source: ValidatorSource = 'body',
+  logger?: AxiomifyLogger,
+  routeId?: string,
 ): ValidateFunction {
-  const jsonSchema = extractJsonSchema(
+  const rawJsonSchema = extractRawJsonSchema(
     schema,
     source === 'response' ? 'output' : 'input',
   );
+  const coercePlan =
+    source === 'response'
+      ? null
+      : buildCoercePlan(rawJsonSchema as Record<string, unknown> | null);
 
-  // ── Query / Params: Zod-only path with pre-coercion ──────────────────────
-  // These always arrive as strings from HTTP. Pre-coerce first, then let
-  // Zod handle the rest. AJV would reject string→number mismatches that
-  // are perfectly valid after coercion, so we skip it entirely.
+  // ── Query / Params: Zod-only path with precomputed coercion plan ──────────
   if (source === 'query' || source === 'params') {
+    const zodValidate = createZodValidator(schema);
+    if (!coercePlan) return zodValidate;
     return (data: unknown) => {
-      const coerced = jsonSchema
-        ? preCoerce(data, jsonSchema as Record<string, unknown>)
-        : data;
-      return createZodValidator(schema)(coerced);
+      const coerced = applyCoercePlan(data, coercePlan, { changed: false });
+      return zodValidate(coerced);
     };
   }
 
-  // ── Body: AJV fast-path with pre-coercion ────────────────────────────────
+  // ── Body / Response: compiled AJV fast-path ───────────────────────────────
   const ajv = getAjv();
+  let fallbackReason: string | null = null;
 
-  if (ajv && jsonSchema) {
-    try {
-      const ajvValidate = ajv.compile(jsonSchema as object);
+  if (ajv) {
+    if (rawJsonSchema) {
+      const structuralMode =
+        source === 'body' ? analyzePureStructuralZod(schema) : 'none';
 
-      return (data: unknown) => {
-        // Pre-coerce string values to the type declared in the JSON Schema.
-        // This handles the case where a client sends `"5"` for a number field
-        // (common with HTML forms, query-string-encoded bodies, etc).
-        const coerced = preCoerce(data, jsonSchema as Record<string, unknown>);
-
-        const structurallyValid = ajvValidate(coerced);
-
-        if (!structurallyValid) {
-          // Fast rejection path — build error map from AJV's already-collected errors.
-          // This is ~428x faster than Zod's error path for complex schemas.
-          const errors: Record<string, string> = {};
-          for (const err of ajvValidate.errors ?? []) {
-            const path =
-              err.instancePath.replace(/^\//, '').replace(/\//g, '.') ||
-              '_root';
-            const isRootMissing =
-              err.instancePath === '' &&
-              (err.keyword === 'type' || err.keyword === 'required');
-            errors[path] = isRootMissing
-              ? 'The request body is missing or empty'
-              : (err.message ?? 'Invalid value');
-          }
-          return { valid: false, errors };
-        }
-
-        // Always run Zod's parse() to apply .default(), .transform(), .coerce.*,
-        // and crucially, to safely strip unknown properties. AJV is only used
-        // as a fast-rejection filter.
+      // Fast single-pass AJV path for pure structural Zod v4 schemas:
+      // validates structure AND strips/rejects unknown properties in a single
+      // JIT-compiled AJV call — zero Zod re-parse, zero preCoerce walk when
+      // JSON types already match!
+      if (structuralMode === 'strip' || structuralMode === 'strict') {
         try {
-          const parsed = schema.parse(coerced);
-          return { valid: true, data: parsed };
+          const targetAjv = structuralMode === 'strip' ? getAjvStrip() : ajv;
+          if (targetAjv) {
+            if (structuralMode === 'strip') {
+              enforceStripAdditionalProperties(rawJsonSchema);
+            }
+            const ajvValidate = targetAjv.compile(rawJsonSchema);
+            return (data: unknown) => {
+              if (ajvValidate(data)) {
+                return { valid: true, data };
+              }
+              if (coercePlan && data !== null && typeof data === 'object') {
+                const state = { changed: false };
+                const coerced = applyCoercePlan(data, coercePlan, state);
+                if (state.changed && ajvValidate(coerced)) {
+                  return { valid: true, data: coerced };
+                }
+              }
+              return { valid: false, errors: formatAjvErrors(ajvValidate) };
+            };
+          }
         } catch {
-          // AJV said valid but Zod disagrees. Fall through to full Zod validator.
-          return createZodValidator(schema)(coerced);
+          // Fall through to standard AJV + Zod hybrid path below.
         }
-      };
-    } catch {
-      // z.toJSONSchema() threw — schema uses features not expressible in JSON
-      // Schema (rare: recursive schemas, ZodNever in non-obvious positions).
+      }
+
+      // Hybrid AJV fast-rejection + Zod parse path (for schemas with
+      // .transform(), .default(), .refine(), unions, passthrough, or mocks).
+      adjustAdditionalProperties(rawJsonSchema, schema);
+      try {
+        const ajvValidate = ajv.compile(rawJsonSchema);
+        const zodFallback = createZodValidator(schema);
+
+        return (data: unknown) => {
+          let target = data;
+          let valid = ajvValidate(target);
+          if (
+            !valid &&
+            coercePlan &&
+            target !== null &&
+            typeof target === 'object'
+          ) {
+            const state = { changed: false };
+            target = applyCoercePlan(target, coercePlan, state);
+            if (state.changed) {
+              valid = ajvValidate(target);
+            }
+          }
+
+          if (!valid) {
+            return { valid: false, errors: formatAjvErrors(ajvValidate) };
+          }
+
+          try {
+            const parsed = schema.parse(target);
+            return { valid: true, data: parsed };
+          } catch {
+            return zodFallback(target);
+          }
+        };
+      } catch (err) {
+        fallbackReason =
+          err instanceof Error ? err.message : 'AJV compile error';
+      }
+    } else {
+      fallbackReason = 'schema is not representable as JSON Schema';
+    }
+
+    if (fallbackReason && logger) {
+      const target = routeId ? `${routeId} (${source})` : source;
+      logger.warn(
+        `[axiomify/validation] AJV fast-path unavailable for ${target} (${fallbackReason}); falling back to Zod safeParse.`,
+        { routeId, source, reason: fallbackReason },
+      );
     }
   }
 
-  // ── Fallback: Zod-only with pre-coercion for body ────────────────────────
-  if (source === 'body' && jsonSchema) {
+  // ── Fallback: Zod-only with precomputed coercion plan for body ────────────
+  const zodValidate = createZodValidator(schema);
+  if (source === 'body' && coercePlan) {
     return (data: unknown) => {
-      const coerced = preCoerce(data, jsonSchema as Record<string, unknown>);
-      return createZodValidator(schema)(coerced);
+      const coerced = applyCoercePlan(data, coercePlan, { changed: false });
+      return zodValidate(coerced);
     };
   }
 
-  return createZodValidator(schema);
+  return zodValidate;
 }
 
 /**
@@ -512,10 +710,6 @@ function createZodValidator(schema: ZodTypeAny): ValidateFunction {
     const errors: Record<string, string> = {};
     for (const issue of result.error.issues) {
       const path = issue.path.length > 0 ? issue.path.join('.') : '_root';
-      // Root-level type mismatch (null/undefined/non-object body when an
-      // object was expected). Detection is code-based — NOT string-matched
-      // — so it survives Zod locale changes, custom error maps, and minor
-      // version upgrades that reword `issue.message`.
       const isRootMissing =
         issue.path.length === 0 &&
         issue.code === 'invalid_type' &&
@@ -530,43 +724,59 @@ function createZodValidator(schema: ZodTypeAny): ValidateFunction {
 
 // ─── ValidationCompiler ───────────────────────────────────────────────────────
 
+interface CompiledRouteValidators {
+  body?: ValidateFunction;
+  query?: ValidateFunction;
+  params?: ValidateFunction;
+  response?: ValidateFunction | Record<number, ValidateFunction>;
+}
+
 export class ValidationCompiler {
-  private compiledSchemas = new Map<
-    string,
-    {
-      body?: ValidateFunction;
-      query?: ValidateFunction;
-      params?: ValidateFunction;
-      response?: ValidateFunction | Record<number, ValidateFunction>;
-    }
-  >();
+  private compiledSchemas = new Map<string, CompiledRouteValidators>();
 
   constructor(private readonly logger: AxiomifyLogger = defaultLogger) {}
 
   public compile(routeId: string, schema: RouteSchema): void {
-    const compiled: {
-      body?: ValidateFunction;
-      query?: ValidateFunction;
-      params?: ValidateFunction;
-      response?: ValidateFunction | Record<number, ValidateFunction>;
-    } = {};
+    const compiled: CompiledRouteValidators = {};
 
     if (schema.body)
-      compiled.body = buildValidator(schema.body as ZodTypeAny, 'body');
+      compiled.body = buildValidator(
+        schema.body as ZodTypeAny,
+        'body',
+        this.logger,
+        routeId,
+      );
     if (schema.query)
-      compiled.query = buildValidator(schema.query as ZodTypeAny, 'query');
+      compiled.query = buildValidator(
+        schema.query as ZodTypeAny,
+        'query',
+        this.logger,
+        routeId,
+      );
     if (schema.params)
-      compiled.params = buildValidator(schema.params as ZodTypeAny, 'params');
+      compiled.params = buildValidator(
+        schema.params as ZodTypeAny,
+        'params',
+        this.logger,
+        routeId,
+      );
 
     if (schema.response) {
       if (isZodSchema(schema.response)) {
-        compiled.response = buildValidator(schema.response, 'response');
+        compiled.response = buildValidator(
+          schema.response,
+          'response',
+          this.logger,
+          routeId,
+        );
       } else {
         const responseMap: Record<number, ValidateFunction> = {};
         for (const [code, zodSchema] of Object.entries(schema.response)) {
           responseMap[Number(code)] = buildValidator(
             zodSchema as ZodTypeAny,
             'response',
+            this.logger,
+            `${routeId}[${code}]`,
           );
         }
         compiled.response = responseMap;
@@ -574,6 +784,83 @@ export class ValidationCompiler {
     }
 
     this.compiledSchemas.set(routeId, compiled);
+  }
+
+  /**
+   * Returns a pre-bound request validator function for a compiled route,
+   * eliminating per-request `Map.get(routeId)` lookups and allowing callers
+   * (such as `RouteRegistry`) to handle 400 validation failures without
+   * paying V8's `Error.captureStackTrace()` cost when no `onError` hooks exist.
+   */
+  public getRequestValidator(
+    routeId: string,
+  ): ((req: AxiomifyRequest) => ValidationFailure | null) | null {
+    const validators = this.compiledSchemas.get(routeId);
+    if (!validators) return null;
+    const bodyVal = validators.body;
+    const queryVal = validators.query;
+    const paramsVal = validators.params;
+    if (!bodyVal && !queryVal && !paramsVal) return null;
+
+    // Specialize the ultra-common single-body-schema case to avoid unused
+    // branches and object allocations on valid requests.
+    if (bodyVal && !queryVal && !paramsVal) {
+      return (req: AxiomifyRequest): ValidationFailure | null => {
+        const result = bodyVal(req.body);
+        if (result.valid) {
+          req.body = result.data;
+          return null;
+        }
+        const errors: Record<string, Record<string, string>> = {
+          body: result.errors!,
+        };
+        return {
+          statusCode: 400,
+          errors,
+          message: formatValidationMessage('Request validation failed', errors),
+        };
+      };
+    }
+
+    return (req: AxiomifyRequest): ValidationFailure | null => {
+      let errors: Record<string, Record<string, string>> | null = null;
+
+      if (bodyVal) {
+        const result = bodyVal(req.body);
+        if (!result.valid) {
+          (errors ??= {}).body = result.errors!;
+        } else {
+          req.body = result.data;
+        }
+      }
+
+      if (queryVal) {
+        const result = queryVal(req.query);
+        if (!result.valid) {
+          (errors ??= {}).query = result.errors!;
+        } else {
+          req.query = result.data as Record<string, string | string[]>;
+        }
+      }
+
+      if (paramsVal) {
+        const result = paramsVal(req.params);
+        if (!result.valid) {
+          (errors ??= {}).params = result.errors!;
+        } else {
+          req.params = result.data as Record<string, string>;
+        }
+      }
+
+      if (errors !== null) {
+        return {
+          statusCode: 400,
+          errors,
+          message: formatValidationMessage('Request validation failed', errors),
+        };
+      }
+      return null;
+    };
   }
 
   public execute(routeId: string, req: AxiomifyRequest): void {
@@ -623,10 +910,6 @@ export class ValidationCompiler {
     if (typeof validators.response === 'function') {
       validator = validators.response;
     } else {
-      // Exact-match only: never fall back to the 200 schema for a different
-      // status code. A 201/204/etc. may have a legitimately different shape,
-      // and silently applying the wrong schema produces false-positive errors.
-      // If no schema is registered for this status code, skip validation.
       validator = validators.response[statusCode];
       if (!validator) return;
     }
@@ -635,10 +918,6 @@ export class ValidationCompiler {
     if (!result.valid) {
       const isProduction = process.env['NODE_ENV'] === 'production';
       if (isProduction) {
-        // In production: log and continue — a response-schema mismatch is a
-        // developer bug, not a user-facing error. Throwing a 500 here would
-        // replace a valid (but mis-typed) payload with an error response,
-        // making the bug harder to diagnose and worsening user impact.
         this.logger.error(
           `[Axiomify] Response validation failed for ${routeId} (status ${statusCode}). ` +
             `The handler returned data that does not match schema.response. ` +
@@ -647,8 +926,6 @@ export class ValidationCompiler {
         );
         return;
       }
-      // In development / test: throw so the developer catches the mismatch
-      // immediately rather than discovering it through a monitoring alert.
       throw new ValidationError(
         'Response validation failed',
         { response: result.errors ?? {} },

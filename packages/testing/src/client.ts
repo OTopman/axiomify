@@ -2,6 +2,11 @@ import type { Axiomify, HttpMethod, SerializerInput } from '@axiomify/core';
 import { makeSerialize } from '@axiomify/core';
 import { TestRequest } from './request';
 import { TestResponse } from './response';
+import {
+  connectTestWs,
+  type TestWsConnection,
+  type WsConnectOptions,
+} from './ws';
 
 // RFC 6265 cookie-name / cookie-value patterns — identical to core's
 // serializeCookie policy, applied to the *request* Cookie header we build.
@@ -245,6 +250,15 @@ export class TestClient {
 
   options(url: string, options: InjectVerbOptions = {}): Promise<TestResponse> {
     return this.inject({ ...options, method: 'OPTIONS', url });
+  }
+
+  /**
+   * Open an in-memory WebSocket connection against an `app.ws()` route
+   * without binding any sockets. Runs upgrade hooks and route plugins,
+   * validates messages against `schema.message`, and captures outgoing traffic.
+   */
+  ws(url: string, options: WsConnectOptions = {}): Promise<TestWsConnection> {
+    return connectTestWs(this.app, url, options, this.defaults);
   }
 }
 

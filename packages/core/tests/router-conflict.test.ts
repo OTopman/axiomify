@@ -1,8 +1,6 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Axiomify } from '../src/app';
 import { RequestStateImpl } from '../src/state';
-import { ValidationError } from '../src/validation';
-import { AxiomifyError } from '../src/errors';
 
 describe('Router conflicts & Strict checks', () => {
   let consoleWarnSpy: any;
@@ -193,6 +191,31 @@ describe('DI Container Sealing', () => {
     });
     expect(resolvedVal).toBe('bar');
   });
+
+  it('rejects forceProvide after bootstrap in non-test environments unless allowForceProvide is set', () => {
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevVitest = process.env.VITEST;
+    process.env.NODE_ENV = 'production';
+    delete process.env.VITEST;
+    try {
+      const app = new Axiomify();
+      app.listen();
+      expect(() => app.forceProvide('vault', { fake: true })).toThrow(
+        /disabled after bootstrap in non-test environments/,
+      );
+
+      const overrideApp = new Axiomify({ allowForceProvide: true });
+      overrideApp.listen();
+      expect(() =>
+        overrideApp.forceProvide('vault', { fake: true }),
+      ).not.toThrow();
+    } finally {
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
+      if (prevVitest === undefined) delete process.env.VITEST;
+      else process.env.VITEST = prevVitest;
+    }
+  });
 });
 
 describe('Request State Immutability', () => {
@@ -248,6 +271,27 @@ describe('Request State Immutability', () => {
     const sym = Symbol('test');
     (state as any)[sym] = 'symbolValue';
     expect((state as any)[sym]).toBe('symbolValue');
+  });
+
+  it('exposes real state keys via Object.keys, in, Object.assign, and JSON.stringify without leaking _data', () => {
+    const state = new RequestStateImpl();
+    state.set('user', { id: 'u1' });
+    state.set('tenant', 'acme');
+
+    expect(Object.keys(state)).toEqual(['user', 'tenant']);
+    expect('user' in state).toBe(true);
+    expect('_data' in state).toBe(false);
+    expect(Object.assign({}, state)).toEqual({
+      user: { id: 'u1' },
+      tenant: 'acme',
+    });
+    expect(JSON.parse(JSON.stringify(state))).toEqual({
+      user: { id: 'u1' },
+      tenant: 'acme',
+    });
+    expect(() => {
+      delete (state as any).user;
+    }).toThrow(/is immutable once set/);
   });
 });
 

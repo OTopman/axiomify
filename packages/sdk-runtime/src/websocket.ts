@@ -14,6 +14,7 @@ export class WebSocketClient {
   private active = false;
   private retries = 0;
   private heartbeatTimer: any = null;
+  private reconnectTimer: any = null;
 
   constructor(
     private url: string,
@@ -30,6 +31,10 @@ export class WebSocketClient {
   disconnect(): void {
     this.active = false;
     this.stopHeartbeat();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (this.ws) {
       this.ws.close();
       this.ws = null;
@@ -44,14 +49,73 @@ export class WebSocketClient {
     }
   }
 
+  private resolveNodeWs(): any | null {
+    if (typeof require === 'function') {
+      try {
+        return require('ws');
+      } catch {
+        return null;
+      }
+    }
+    const modApi = (
+      globalThis as {
+        process?: {
+          getBuiltinModule?: (id: string) => { createRequire?: any };
+        };
+      }
+    ).process?.getBuiltinModule?.('node:module');
+    if (modApi?.createRequire) {
+      try {
+        const anchor =
+          typeof __filename === 'string'
+            ? __filename
+            : `${process.cwd()}/package.json`;
+        const req = modApi.createRequire(anchor);
+        return req('ws');
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  private resolveWsImpl(needsHeaders: boolean): {
+    Impl: any;
+    isNodeWs: boolean;
+  } {
+    // Standard WHATWG WebSocket (browsers and Node 22+) does not accept custom
+    // handshake headers. Prefer Node `ws` whenever custom headers are supplied.
+    if (needsHeaders) {
+      const nodeWs = this.resolveNodeWs();
+      if (nodeWs) {
+        return { Impl: nodeWs, isNodeWs: true };
+      }
+    }
+    const globalWs = (globalThis as any).WebSocket;
+    if (globalWs) {
+      return { Impl: globalWs, isNodeWs: false };
+    }
+    const nodeWs = this.resolveNodeWs();
+    if (nodeWs) {
+      return { Impl: nodeWs, isNodeWs: true };
+    }
+    throw new Error(
+      'No WebSocket implementation available in this environment.',
+    );
+  }
+
   private establishConnection(): void {
     if (!this.active) return;
 
-    // Use native WebSocket or import ws in Node
-    const WSImpl = (globalThis as any).WebSocket || require('ws');
-
     try {
-      this.ws = new WSImpl(this.url);
+      const hasHeaders = Boolean(
+        this.options.headers && Object.keys(this.options.headers).length > 0,
+      );
+      const { Impl: WSImpl, isNodeWs } = this.resolveWsImpl(hasHeaders);
+      this.ws =
+        isNodeWs && hasHeaders
+          ? new WSImpl(this.url, { headers: this.options.headers })
+          : new WSImpl(this.url);
 
       this.ws.onopen = () => {
         this.retries = 0;
@@ -94,7 +158,13 @@ export class WebSocketClient {
     }
 
     const delay = baseDelay * Math.pow(2, this.retries - 1);
-    setTimeout(() => this.establishConnection(), delay);
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+    }
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.establishConnection();
+    }, delay);
   }
 
   private startHeartbeat(): void {

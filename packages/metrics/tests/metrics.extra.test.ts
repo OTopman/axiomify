@@ -1,5 +1,5 @@
-import { describe, expect, it, vi, afterEach } from 'vitest';
 import { Axiomify } from '@axiomify/core';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useMetrics } from '../src/index';
 
 function makeReq(overrides: any = {}) {
@@ -236,5 +236,93 @@ describe('useMetrics — Prometheus output format', () => {
     });
     await metricsRoute.handler(makeReq({ path: '/metrics' }), res);
     expect(output).toContain('ws_connected_clients 5');
+  });
+
+  it('emits Prometheus latency histograms with configurable buckets', async () => {
+    const app = new Axiomify();
+    useMetrics(app, { path: '/metrics', buckets: [0.01, 0.5, 1] });
+    const hooks = (app as any).hooks.hooks;
+
+    const req = makeReq({ path: '/fast' });
+    req.state.startTime = process.hrtime.bigint();
+    for (const h of hooks.onPostHandler)
+      await h(req, makeRes(), { route: { path: '/fast' } as any, params: {} });
+
+    const metricsRoute = app.registeredRoutes.find(
+      (r) => r.path === '/metrics',
+    )!;
+    let output = '';
+    const res = makeRes();
+    res.sendRaw = vi.fn((s: string) => {
+      output = s;
+    });
+    await metricsRoute.handler(makeReq({ path: '/metrics' }), res);
+
+    expect(output).toContain('# TYPE http_request_duration_seconds histogram');
+    expect(output).toContain(
+      'http_request_duration_seconds_bucket{method="GET",route="/fast",status="200",le="0.01"}',
+    );
+    expect(output).toContain(
+      'http_request_duration_seconds_bucket{method="GET",route="/fast",status="200",le="0.5"}',
+    );
+    expect(output).toContain(
+      'http_request_duration_seconds_bucket{method="GET",route="/fast",status="200",le="+Inf"} 1',
+    );
+    expect(output).toContain(
+      'http_request_duration_seconds_count{method="GET",route="/fast",status="200"} 1',
+    );
+    expect(output).toContain(
+      'http_request_duration_seconds_sum{method="GET",route="/fast",status="200"}',
+    );
+  });
+
+  it('bounds HTTP series cardinality via maxSeries and WS rooms via maxWsRooms', async () => {
+    const fakeWsManager = {
+      getStats: () => ({
+        connectedClients: 10,
+        rooms: { roomA: 2, roomB: 3, roomC: 4, roomD: 1 },
+      }),
+    };
+    const app = new Axiomify();
+    useMetrics(app, {
+      path: '/metrics',
+      maxSeries: 2,
+      maxWsRooms: 2,
+      wsManager: fakeWsManager,
+    });
+    const hooks = (app as any).hooks.hooks;
+
+    for (const routePath of ['/r1', '/r2', '/r3', '/r4']) {
+      const req = makeReq({ path: routePath });
+      req.state.startTime = process.hrtime.bigint();
+      for (const h of hooks.onPostHandler)
+        await h(req, makeRes(), {
+          route: { path: routePath } as any,
+          params: {},
+        });
+    }
+
+    const metricsRoute = app.registeredRoutes.find(
+      (r) => r.path === '/metrics',
+    )!;
+    let output = '';
+    const res = makeRes();
+    res.sendRaw = vi.fn((s: string) => {
+      output = s;
+    });
+    await metricsRoute.handler(makeReq({ path: '/metrics' }), res);
+
+    expect(output).toContain('route="/r1"');
+    expect(output).toContain('route="/r2"');
+    expect(output).not.toContain('route="/r3"');
+    expect(output).not.toContain('route="/r4"');
+    expect(output).toContain(
+      'http_requests_total{method="GET",route="__overflow__",status="200"} 2',
+    );
+
+    expect(output).toContain('ws_room_clients{room="roomA"} 2');
+    expect(output).toContain('ws_room_clients{room="roomB"} 3');
+    expect(output).not.toContain('room="roomC"');
+    expect(output).toContain('ws_room_clients{room="__overflow__"} 5');
   });
 });

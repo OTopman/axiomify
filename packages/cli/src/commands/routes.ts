@@ -98,9 +98,10 @@ function matchesFilter(route: NormalisedRoute, opts: RoutesOptions): boolean {
     // Glob-lite: '*' matches any chars, otherwise substring match.
     const pat = opts.filter;
     if (pat.includes('*')) {
+      const collapsed = pat.replace(/\*+/g, '*');
       const re = new RegExp(
         '^' +
-          pat
+          collapsed
             .split('*')
             .map((s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&'))
             .join('.*') +

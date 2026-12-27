@@ -1,10 +1,15 @@
-import { prompt } from 'enquirer';
+import type Enquirer from 'enquirer';
+import * as enquirerPkg from 'enquirer';
 import { execa } from 'execa';
 import { existsSync } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
 import pc from 'picocolors';
 import pkg from '../../package.json';
+const prompt: typeof Enquirer.prompt =
+  (enquirerPkg as unknown as { prompt?: typeof Enquirer.prompt }).prompt ??
+  (enquirerPkg as unknown as { default: { prompt: typeof Enquirer.prompt } })
+    .default.prompt;
 
 const DEV_COMMAND_BY_PM: Record<InitAnswers['packageManager'], string> = {
   npm: 'npm run dev',

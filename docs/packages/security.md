@@ -103,3 +103,44 @@ on the fast inline-cache path.
 The XSS sanitiser uses a "replace-until-stable" loop (CWE-20 / CWE-80
 mitigation) so multi-character bypass patterns like
 `<scrip<script>t>alert(1)</script>` don't survive a single-pass regex.
+
+## Opt-in CSRF Protection
+
+`@axiomify/security` includes stateless, cluster- and serverless-safe **signed
+double-submit cookie CSRF protection** with optional session binding and Fetch
+Metadata (`Sec-Fetch-Site`) defense-in-depth. It adds **zero overhead** unless
+explicitly enabled.
+
+### Exports
+
+- `useCsrf(app, options)` — registers global CSRF protection via `onRequest`
+- `createCsrfMiddleware(options)` — route-level `RouteMiddleware`
+- `generateCsrfToken(secret, binding?)` / `verifyCsrfToken(token, secret, binding?)` — low-level HMAC-SHA256 helpers
+- `useSecurity(app, { csrf: options })` — convenience wiring alongside `useSecurity`
+
+### Quick Start
+
+```typescript
+import { useCsrf } from '@axiomify/security';
+
+useCsrf(app, {
+  secret: process.env.CSRF_SECRET!, // >= 32 bytes (256 bits) required
+  cookieName: '__Host-csrf',
+  cookieOptions: {
+    path: '/',
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'lax',
+    httpOnly: false, // set true for server-rendered HTML forms using req.state.csrfToken()
+  },
+  getSessionId: (req) => req.state.session?.id, // optional session binding
+  ignorePaths: ['/webhooks/stripe'],
+});
+```
+
+- **Safe methods (`GET`, `HEAD`, `OPTIONS`)** ensure a valid signed cookie
+  (`<nonce>.<hmac-sha256>`) exists and expose `req.state.csrfToken()`.
+- **State-changing methods (`POST`, `PUT`, `PATCH`, `DELETE`)** reject
+  `Sec-Fetch-Site: cross-site` requests (when `checkFetchMetadata` is enabled,
+  default `true`), verify the signed cookie HMAC (and optional session binding),
+  and compare it in constant time against `X-CSRF-Token` / `X-XSRF-Token` or
+  `req.body._csrf`.

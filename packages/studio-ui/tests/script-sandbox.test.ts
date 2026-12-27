@@ -380,5 +380,54 @@ describe('Axiomify Scripting Sandbox', () => {
       expect(result.tests).toHaveLength(1);
       expect(result.tests[0].passed).toBe(true);
     });
+
+    it('executes Extract auth token test snippet without stack overflow', async () => {
+      const script = `
+        $.test('Extract auth token', () => {
+          const res = $.response.json();
+          $.expect(res.token).toBeDefined();
+          $.env.set('token', res.token);
+        });
+      `;
+      const result = await executeScriptSandbox(script, {
+        request: dummyRequest,
+        response: dummyResponse,
+      });
+      expect(result.success).toBe(true);
+      expect(result.tests).toHaveLength(1);
+      expect(result.tests[0].name).toBe('Extract auth token');
+      expect(result.tests[0].passed).toBe(true);
+      expect(result.tests[0].error).toBeUndefined();
+      expect(result.mutatedEnv['token']).toBe('jwt_secret_token_abc');
+    });
+
+    it('blocks host escape via indirect eval, constructor chain, localStorage, and fetch', async () => {
+      const script = `
+        const indirectGlobal = (0, eval)('this');
+        const protoHostType = ({}).constructor.constructor('return typeof process')();
+        const timeoutHostType = setTimeout.constructor.constructor('return typeof process')();
+        $.test('No host process or globals leaked', () => {
+          $.expect(typeof indirectGlobal.process).toBe('undefined');
+          $.expect(typeof indirectGlobal.fetch).toBe('undefined');
+          $.expect(typeof indirectGlobal.localStorage).toBe('undefined');
+          $.expect(protoHostType).toBe('undefined');
+          $.expect(timeoutHostType).toBe('undefined');
+        });
+      `;
+      const result = await executeScriptSandbox(script, {
+        request: dummyRequest,
+      });
+      expect(result.success).toBe(true);
+      expect(result.tests[0].passed).toBe(true);
+    });
+
+    it('terminates synchronous infinite loops via VM timeout', async () => {
+      const result = await executeScriptSandbox('while (true) {}', {
+        request: dummyRequest,
+        timeoutMs: 100,
+      });
+      expect(result.success).toBe(false);
+      expect(result.error).toMatch(/timed out/i);
+    });
   });
 });

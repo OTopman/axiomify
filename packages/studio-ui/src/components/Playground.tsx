@@ -87,7 +87,11 @@ export const Playground: React.FC<PlaygroundProps> = ({
   const [running, setRunning] = useState(false);
   const [editorLoading, setEditorLoading] = useState(true);
   const [intellisenseReady, setIntellisenseReady] = useState(false);
-  const [appBaseUrl, setAppBaseUrl] = useState('http://localhost:3000');
+  const [appBaseUrl, setAppBaseUrl] = useState(
+    discovery?.appBaseUrl ||
+      discovery?.config?.appBaseUrl ||
+      'http://localhost:3000',
+  );
   const [completionMenu, setCompletionMenu] = useState<CompletionMenu | null>(
     null,
   );
@@ -142,7 +146,12 @@ export const Playground: React.FC<PlaygroundProps> = ({
         setStarterCode(data.starterCode);
         setSdkFiles(data.files);
         setCode(data.starterCode);
-        setAppBaseUrl(data.appBaseUrl || 'http://localhost:3000');
+        setAppBaseUrl(
+          data.appBaseUrl ||
+            discovery?.appBaseUrl ||
+            discovery?.config?.appBaseUrl ||
+            'http://localhost:3000',
+        );
         setCompletionMenu(null);
         if (data.files.length > 0) {
           setSelectedPreviewFile(data.files[0].path);

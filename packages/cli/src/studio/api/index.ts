@@ -30,14 +30,25 @@ import {
 } from './export';
 import { handleGetHealth } from './health';
 import { handleGetHooks } from './hooks';
+import { handleGetJobs } from './jobs';
 import { handleDeleteLogs, handleExportLogs, handleGetLogs } from './logs';
 import { handleGetAppMetrics } from './metrics';
 import { handleGetOpenApi, handlePostOpenApiSync } from './openapi';
+import {
+  handleDeleteOtlpMetrics,
+  handleDeleteOtlpTraces,
+  handleGetOtlpMetrics,
+  handleGetOtlpTraces,
+  handlePostOtlpLogs,
+  handlePostOtlpMetrics,
+  handlePostOtlpTraces,
+} from './otlp';
 import { handleDeletePerf, handleGetPerf } from './perf';
 import {
   handleGetPlaygroundSdk,
   handlePostPlaygroundExecute,
 } from './playground';
+import { handleGetPrivacy, handlePostPrivacy } from './privacy';
 import { handleGetQuality } from './quality';
 import {
   handleDeleteSession,
@@ -61,19 +72,8 @@ import {
 } from './sdk-impact';
 import { handleGetSecurityReport, handlePostRunProbes } from './security';
 import { handleGetSystem } from './system';
-import { handleGetPrivacy, handlePostPrivacy } from './privacy';
 import { handleGetWsAnalytics } from './ws-analytics';
-import { handleGetWsRoutes } from './ws-tester';
-import { handleGetJobs } from './jobs';
-import {
-  handlePostOtlpTraces,
-  handlePostOtlpMetrics,
-  handlePostOtlpLogs,
-  handleGetOtlpTraces,
-  handleDeleteOtlpTraces,
-  handleGetOtlpMetrics,
-  handleDeleteOtlpMetrics,
-} from './otlp';
+import { handleGetWsRoutes, handleSetAppBaseUrl } from './ws-tester';
 
 export interface StudioApiContext {
   /** Returns the latest cached discovery result. */
@@ -286,6 +286,14 @@ export function registerStudioApi(
   // ── WebSocket Tester ───────────────────────────────────────────────────────
   router.get('/__studio/api/ws/routes', (req, res) => {
     handleGetWsRoutes(req, res, ctx.getDiscovery());
+  });
+
+  router.post('/__studio/api/ws/base-url', (req, res) => {
+    handleSetAppBaseUrl(req, res);
+  });
+
+  router.post('/__studio/api/config/base-url', (req, res) => {
+    handleSetAppBaseUrl(req, res);
   });
 
   // ── Source Inspector & Error Debugger ──────────────────────────────────────

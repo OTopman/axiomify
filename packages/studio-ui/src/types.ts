@@ -94,10 +94,14 @@ export interface DiscoveryData {
     synced: boolean;
     diffs: string[];
   };
+  appBaseUrl?: string;
+  appPort?: number;
   config: {
     httpRouteCount: number;
     wsRouteCount: number;
     hookCount: number;
+    appBaseUrl?: string;
+    appPort?: number;
     [key: string]: any;
   };
   hooks: HookItem[];

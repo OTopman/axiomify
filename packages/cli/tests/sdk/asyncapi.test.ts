@@ -151,7 +151,7 @@ describe('AsyncAPI Ingestion & Client Generation', () => {
       "const wsBase = this.config.baseUrl.replace(/^http/, 'ws');",
     );
     expect(clientCode).toContain(
-      'return new RoomsRoomIdChannelClient(`\${wsBase}/rooms/${params.roomId}`, options);',
+      'return new RoomsRoomIdChannelClient(`\${wsBase}/rooms/${encodeURIComponent(String(params.roomId))}`, options);',
     );
 
     // Verify generated ChannelClient class

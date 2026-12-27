@@ -83,7 +83,11 @@ describe('SSE', () => {
       method: 'GET',
       path: '/events',
       handler: async (_req, res) => {
-        expect(res.capabilities).toEqual({ sse: true, streaming: true });
+        expect(res.capabilities).toEqual({
+          sse: true,
+          streaming: true,
+          trailers: true,
+        });
         const sse = res as SseCapableResponse;
         sse.sseInit(15000);
         sse.sseSend({ n: 1 });
@@ -125,6 +129,63 @@ describe('SSE', () => {
     expect(res.sseStarted).toBe(true);
     expect(res.headers['content-type']).toBe('text/event-stream');
     expect(res.sseEvents).toEqual([{ data: { hello: true } }]);
+  });
+
+  it('rejects CR/LF/NUL in sseSend event names and splits CRLF data consistently', async () => {
+    const app = new Axiomify();
+    app.route({
+      method: 'GET',
+      path: '/sse-frame-check',
+      handler: async (_req, res) => {
+        expect(() => res.sseSend!('x', 'bad\ndata: spoof')).toThrow(
+          /frame injection/i,
+        );
+        res.sseSend!('line1\r\nline2\rline3', 'ok');
+      },
+    });
+
+    const res = await createTestClient(app).get('/sse-frame-check');
+    expect(res.body).toBe(
+      'event: ok\ndata: line1\ndata: line2\ndata: line3\n\n',
+    );
+  });
+
+  it('streams async-iterable SSE events with id/retry and captures trailers', async () => {
+    const app = new Axiomify();
+    app.route({
+      method: 'GET',
+      path: '/sse-iter',
+      handler: async (_req, res) => {
+        async function* gen() {
+          yield { data: { step: 1 }, event: 'tick', id: '1', retry: 3000 };
+          yield { data: 'done', id: '2' };
+        }
+        await res.sse!(gen(), { heartbeatMs: 5000 });
+      },
+    });
+    app.route({
+      method: 'GET',
+      path: '/with-trailer',
+      handler: async (_req, res) => {
+        res.setTrailer!('X-Checksum', 'sha256=abc');
+        res.send({ ok: true });
+      },
+    });
+
+    const sseRes = await createTestClient(app).get('/sse-iter');
+    expect(sseRes.statusCode).toBe(200);
+    expect(sseRes.sseHeartbeatMs).toBe(5000);
+    expect(sseRes.sseEvents).toEqual([
+      { data: { step: 1 }, event: 'tick', id: '1', retry: 3000 },
+      { data: 'done', id: '2' },
+    ]);
+    expect(sseRes.body).toContain(
+      'id: 1\nretry: 3000\nevent: tick\ndata: {"step":1}\n\n',
+    );
+
+    const trRes = await createTestClient(app).get('/with-trailer');
+    expect(trRes.statusCode).toBe(200);
+    expect(trRes.trailers).toEqual({ 'x-checksum': 'sha256=abc' });
   });
 });
 
@@ -171,5 +232,53 @@ describe('timeout', () => {
 
     const res = await createTestClient(app).get('/late');
     expect(res.data).toEqual({ late: true });
+  });
+
+  it('covers TestResponse header/trailer/sendRaw/stream injection guards, header helpers, and json errors', async () => {
+    const app = new Axiomify();
+    app.route({
+      method: 'GET',
+      path: '/guards',
+      handler: (_req, res) => {
+        expect(() => res.header('Bad Name', 'v')).toThrow(/invalid header/i);
+        expect(() => res.header('X-Ok', 'v\r\nEvil: 1')).toThrow(/CR\/LF/i);
+        expect(() => res.setTrailer!('Bad Name', 'v')).toThrow(
+          /invalid header/i,
+        );
+        expect(() => res.setTrailer!('X-Tr', 'v\nbad')).toThrow(/CR\/LF/i);
+        expect(() => res.sendRaw('x', 'text/plain\r\nX: 1')).toThrow(/CR\/LF/i);
+        expect(() =>
+          res.stream(Readable.from(['a']), 'text/plain\r\nX: 1'),
+        ).toThrow(/CR\/LF/i);
+
+        res.header('X-Temp', '1');
+        expect(res.getHeader('x-temp')).toBe('1');
+        res.removeHeader('X-Temp');
+        expect(res.getHeader('x-temp')).toBeUndefined();
+        res.sendRaw(Buffer.from('raw-buf'), 'text/plain');
+        // Second sends/streams/sseInit are no-ops after headersSent
+        res.send({ ignored: true });
+        res.sendRaw('ignored');
+        res.stream(Readable.from(['ignored']));
+        res.sseInit!(1000);
+      },
+    });
+    app.route({
+      method: 'GET',
+      path: '/raw-num',
+      handler: (_req, res) => {
+        res.sendRaw(42);
+      },
+    });
+
+    const r1 = await createTestClient(app).get('/guards');
+    expect(r1.body).toBe('raw-buf');
+    expect(r1.completed).toBe(true);
+    expect(r1.onStreamClose).toBeNull();
+    expect(() => r1.json()).toThrow(/failed to parse/i);
+
+    const r2 = await createTestClient(app).get('/raw-num');
+    expect(r2.body).toBe('42');
+    expect(r2.headers['content-type']).toBe('text/plain');
   });
 });

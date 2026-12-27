@@ -81,7 +81,7 @@ Axiomify is an ultra high-performance Node.js framework built exclusively on `uW
 
 | Package                                              | Description                                                           |
 | ---------------------------------------------------- | --------------------------------------------------------------------- |
-| [`@axiomify/openapi`](packages/openapi/)             | OpenAPI 3.0 from Zod schemas — Zod v4 native via `z.toJSONSchema()`   |
+| [`@axiomify/openapi`](packages/openapi/)             | OpenAPI 3.1.0 from Zod schemas — Zod v4 native via `z.toJSONSchema()` |
 | [`@axiomify/logger`](packages/logger/)               | Structured logging with recursive PII masking                         |
 | [`@axiomify/metrics`](packages/metrics/)             | Prometheus metrics — bounded cardinality, WebSocket stats integration |
 | [`@axiomify/observability`](packages/observability/) | Trace-context propagation and `Server-Timing` instrumentation         |
@@ -286,7 +286,7 @@ useOpenAPI(app, {
 // Swagger UI at /docs, spec at /docs/openapi.json
 ```
 
-Uses `z.toJSONSchema()` (Zod v4 built-in, emits JSON Schema 2020-12). No third-party schema bridge needed. Per-route docs live on `route.openapi` and mirror the [OAS 3.0.3 Operation Object](https://spec.openapis.org/oas/v3.0.3#operation-object) verbatim — see the [OpenAPI package guide](docs/packages/openapi.md).
+Uses `z.toJSONSchema()` (Zod v4 built-in, emits JSON Schema 2020-12). No third-party schema bridge needed. Per-route docs live on `route.schema` and mirror the [OAS 3.1.0 Operation Object](https://spec.openapis.org/oas/v3.1.0#operation-object) verbatim — see the [OpenAPI package guide](docs/packages/openapi.md).
 
 ---
 

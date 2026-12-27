@@ -7,6 +7,8 @@ import {
   Database,
   Download,
   FileJson,
+  PanelLeftClose,
+  PanelLeftOpen,
   Radio,
   Search,
   Shield,
@@ -14,7 +16,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import React, { useEffect, useMemo, useState } from 'react';
-import { apiFetch, getToken } from '../utils/api';
+import { apiFetch, authorizedDownload } from '../utils/api';
 
 interface RecorderProps {
   onReplay?: (method: string, path: string) => void;
@@ -31,6 +33,7 @@ export const Recorder: React.FC<RecorderProps> = ({ onReplay }) => {
   const [savingPrivacy, setSavingPrivacy] = useState(false);
   const [selectedRequestId, setSelectedRequestId] = useState<string>('');
   const [filterText, setFilterText] = useState('');
+  const [streamCollapsed, setStreamCollapsed] = useState(false);
   const [activeDetailSection, setActiveDetailSection] = useState<
     'request' | 'middlewares' | 'queries' | 'response'
   >('request');
@@ -134,9 +137,13 @@ export const Recorder: React.FC<RecorderProps> = ({ onReplay }) => {
   };
 
   const handleExport = (format: 'har' | 'json') => {
-    const token = getToken();
     const endpoint = format === 'har' ? 'har' : 'export';
-    window.location.href = `/__studio/api/session/${endpoint}?token=${encodeURIComponent(token)}`;
+    const fallback = format === 'har' ? 'session.har' : 'session.json';
+    authorizedDownload(`/__studio/api/session/${endpoint}`, fallback).catch(
+      (err) => {
+        console.error('Failed to export session:', err);
+      },
+    );
   };
 
   const handleCopy = (text: string, key: string) => {
@@ -448,17 +455,35 @@ export const Recorder: React.FC<RecorderProps> = ({ onReplay }) => {
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: '320px 1fr',
+            gridTemplateColumns: streamCollapsed ? '28px 1fr' : '320px 1fr',
             flex: 1,
             overflow: 'hidden',
           }}
         >
+          {/* Collapsed Rail for Transactions Stream */}
+          {streamCollapsed && (
+            <div
+              role="button"
+              tabIndex={0}
+              className="collapsed-section-rail left"
+              onClick={() => setStreamCollapsed(false)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ')
+                  setStreamCollapsed(false);
+              }}
+              title="Click to expand Transactions stream"
+            >
+              <PanelLeftOpen size={14} />
+              <span className="rail-label">Stream ({entries.length})</span>
+            </div>
+          )}
+
           {/* Left Panel: Stream of Transactions */}
           <div
             style={{
               borderRight: '1px solid var(--border)',
               background: 'var(--bg-secondary)',
-              display: 'flex',
+              display: streamCollapsed ? 'none' : 'flex',
               flexDirection: 'column',
               overflow: 'hidden',
             }}
@@ -506,6 +531,19 @@ export const Recorder: React.FC<RecorderProps> = ({ onReplay }) => {
                   }}
                 />
               </div>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{
+                  padding: '3px 5px',
+                  color: 'var(--text-muted)',
+                  height: 'auto',
+                }}
+                onClick={() => setStreamCollapsed(true)}
+                title="Collapse Transactions stream"
+              >
+                <PanelLeftClose size={13} />
+              </button>
             </div>
 
             {/* List */}
@@ -643,6 +681,35 @@ export const Recorder: React.FC<RecorderProps> = ({ onReplay }) => {
               overflowY: 'auto',
             }}
           >
+            {streamCollapsed && (
+              <div
+                style={{
+                  padding: '10px 16px',
+                  borderBottom: '1px solid var(--border)',
+                  background: 'var(--bg-secondary)',
+                  display: 'flex',
+                  alignItems: 'center',
+                }}
+              >
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{
+                    padding: '4px 8px',
+                    fontSize: '11px',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '5px',
+                    color: 'var(--text-secondary)',
+                  }}
+                  onClick={() => setStreamCollapsed(false)}
+                  title="Expand Transactions stream"
+                >
+                  <PanelLeftOpen size={13} style={{ color: 'var(--accent)' }} />
+                  <span style={{ fontWeight: 500 }}>Transactions</span>
+                </button>
+              </div>
+            )}
             {selectedEntry ? (
               <div
                 style={{

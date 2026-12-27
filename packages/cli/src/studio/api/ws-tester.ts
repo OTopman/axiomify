@@ -5,9 +5,9 @@
  *
  * GET /__studio/api/ws/routes — returns discovered WS routes and their schemas.
  */
-import type { ServerResponse, IncomingMessage } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { StudioDiscoveryResult } from '../discovery/types';
-import { sendJson } from '../server/http-server';
+import { readBody, sendJson } from '../server/http-server';
 
 /**
  * The app server's base URL for WS connections. Set via {@link setAppBaseUrl}
@@ -54,4 +54,42 @@ export function handleGetWsRoutes(
     routes: routesWithSchemas,
     appBaseUrl,
   });
+}
+
+export async function handleSetAppBaseUrl(
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
+  try {
+    const body = await readBody(req);
+    const data = JSON.parse(body || '{}');
+    if (typeof data.appBaseUrl === 'string' && data.appBaseUrl.trim()) {
+      const cleanUrl = data.appBaseUrl.trim().replace(/\/+$/, '');
+      let parsed: URL;
+      try {
+        parsed = new URL(cleanUrl);
+      } catch {
+        sendJson(res, { error: 'Invalid appBaseUrl' }, 400);
+        return;
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        sendJson(
+          res,
+          { error: 'appBaseUrl must use http: or https: protocol' },
+          400,
+        );
+        return;
+      }
+      setAppBaseUrl(cleanUrl);
+      sendJson(res, { success: true, appBaseUrl: cleanUrl });
+      return;
+    }
+    sendJson(res, { error: 'Invalid appBaseUrl' }, 400);
+  } catch (err: any) {
+    if (err?.message === 'Request body too large') {
+      sendJson(res, { error: 'Request body too large' }, 413);
+      return;
+    }
+    sendJson(res, { error: 'Invalid JSON payload' }, 400);
+  }
 }

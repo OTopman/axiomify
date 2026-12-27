@@ -1,6 +1,11 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { StudioDiscoveryResult } from '../discovery/types';
-import { readBody, sendJson } from '../server/http-server';
+import {
+  isAllowedLocalOrigin,
+  readBody,
+  sendJson,
+} from '../server/http-server';
+import { redactTextForStudio } from './privacy';
 import { getContractResults } from './contracts';
 import { getRouteLatenciesMap } from './perf';
 import { getSessionData } from './recorder';
@@ -170,12 +175,16 @@ export function buildContext(
             }
           : undefined,
         errors: (e.errors || []).map((err: any) => ({
-          name: err.name,
-          message: err.message,
-          stack: err.stack ? err.stack.split('\n').slice(0, 3).join('\n') : '',
+          name: redactTextForStudio(err?.name ?? ''),
+          message: redactTextForStudio(err?.message ?? ''),
+          stack: err?.stack
+            ? redactTextForStudio(
+                String(err.stack).split('\n').slice(0, 3).join('\n'),
+              )
+            : '',
         })),
         queries: (e.queries || []).map((q: any) => ({
-          query: q.query,
+          query: redactTextForStudio(q?.query ?? ''),
           durationMs: q.durationMs,
           failed: !!q.failed,
         })),
@@ -322,7 +331,9 @@ Instructions:
   let fetchBody: any = {};
 
   if (provider === 'gemini') {
-    fetchUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse&key=${apiKey}`;
+    fetchUrl =
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse';
+    fetchHeaders['x-goog-api-key'] = apiKey;
     fetchBody = {
       contents: [
         {
@@ -390,12 +401,17 @@ Instructions:
       return;
     }
 
-    res.writeHead(200, {
+    const allowedOrigin = isAllowedLocalOrigin(req.headers.origin);
+    const sseHeaders: Record<string, string> = {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
       Connection: 'keep-alive',
-      'Access-Control-Allow-Origin': '*',
-    });
+      Vary: 'Origin',
+    };
+    if (allowedOrigin) {
+      sseHeaders['Access-Control-Allow-Origin'] = allowedOrigin;
+    }
+    res.writeHead(200, sseHeaders);
 
     const reader = aiResponse.body;
     if (!reader) {

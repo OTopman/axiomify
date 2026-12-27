@@ -3,9 +3,14 @@
  *
  * Emits Zod validation schemas for all types in the IR schema.
  */
-import type { IRSchema, IRType, IRTypeRef } from '../../../ir/types';
 import { TypeGraph } from '../../../ir/type-graph';
+import type { IRSchema, IRType, IRTypeRef } from '../../../ir/types';
 import { Emitter } from '../../emitter';
+import {
+  assertSafeIdentifier,
+  escapeDoubleQuoted,
+  escapeSingleQuoted,
+} from '../../sanitize';
 
 export class TsValidatorEmitter {
   constructor(
@@ -32,65 +37,71 @@ export class TsValidatorEmitter {
   }
 
   private emitValidator(emitter: Emitter, type: IRType): void {
+    const typeId = assertSafeIdentifier(type.id, 'type', 'js');
+    const formatProp = (name: string) =>
+      /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(name)
+        ? name
+        : `'${escapeSingleQuoted(name)}'`;
     switch (type.kind) {
       case 'object':
         emitter.block(
-          `export const ${type.id}Schema = z.object({`,
+          `export const ${typeId}Schema = z.object({`,
           `});`,
           () => {
             for (const field of type.fields) {
               const zodChain = this.renderZodChain(field.type);
               const req = field.required ? '' : '.optional()';
-              emitter.line(`${field.name}: ${zodChain}${req},`);
+              emitter.line(`${formatProp(field.name)}: ${zodChain}${req},`);
             }
           },
         );
         break;
 
       case 'enum':
-        const valList = type.values
-          .map((v: any) =>
-            typeof v.value === 'string' ? `"${v.value}"` : v.value,
-          )
-          .join(', ');
         emitter.line(
-          `export const ${type.id}Schema = z.union([${type.values.map((v: any) => (typeof v.value === 'string' ? `z.literal("${v.value}")` : `z.literal(${v.value})`)).join(', ')}]);`,
+          `export const ${typeId}Schema = z.union([${type.values
+            .map((v: any) =>
+              typeof v.value === 'string'
+                ? `z.literal("${escapeDoubleQuoted(v.value)}")`
+                : `z.literal(${Number(v.value)})`,
+            )
+            .join(', ')}]);`,
         );
         break;
 
       case 'union':
         emitter.line(
-          `export const ${type.id}Schema = z.union([${type.members.map((m: any) => this.renderZodChain(m)).join(', ')}]);`,
+          `export const ${typeId}Schema = z.union([${type.members.map((m: any) => this.renderZodChain(m)).join(', ')}]);`,
         );
         break;
 
       case 'intersection':
         emitter.line(
-          `export const ${type.id}Schema = z.intersection(${type.members.map((m: any) => this.renderZodChain(m)).join(', ')});`,
+          `export const ${typeId}Schema = z.intersection(${type.members.map((m: any) => this.renderZodChain(m)).join(', ')});`,
         );
         break;
 
       case 'array':
         emitter.line(
-          `export const ${type.id}Schema = z.array(${this.renderZodChain(type.items)});`,
+          `export const ${typeId}Schema = z.array(${this.renderZodChain(type.items)});`,
         );
         break;
 
       case 'scalar':
         emitter.line(
-          `export const ${type.id}Schema = ${this.renderScalarZod(type.scalar)};`,
+          `export const ${typeId}Schema = ${this.renderScalarZod(type.scalar)};`,
         );
         break;
 
       default:
-        emitter.line(`export const ${type.id}Schema = z.any();`);
+        emitter.line(`export const ${typeId}Schema = z.any();`);
         break;
     }
   }
 
   private renderZodChain(ref: IRTypeRef): string {
     let t = 'z.any()';
-    if (ref.ref) t = `${ref.ref}Schema`;
+    if (ref.ref) t = `${assertSafeIdentifier(ref.ref, 'type ref', 'js')}Schema`;
     else if (ref.inline) {
       if (ref.inline.kind === 'scalar')
         t = this.renderScalarZod(ref.inline.scalar);

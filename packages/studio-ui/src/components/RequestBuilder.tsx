@@ -47,6 +47,8 @@ import {
   Layers,
   PanelLeftClose,
   PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
   Play,
   Plus,
   Search,
@@ -189,6 +191,7 @@ export const RequestBuilder: React.FC<RequestBuilderProps> = ({
 
   // Route Sub-Sidebar State
   const [routesSidebarCollapsed, setRoutesSidebarCollapsed] = useState(false);
+  const [responseCollapsed, setResponseCollapsed] = useState(false);
   const [routeSearch, setRouteSearch] = useState('');
   const [routeMethodFilter, setRouteMethodFilter] = useState('ALL');
   const [openFolders, setOpenFolders] = useState<Record<string, boolean>>({
@@ -468,11 +471,25 @@ export const RequestBuilder: React.FC<RequestBuilderProps> = ({
       (s) => s.method === m && s.path === p,
     );
 
-    // Fill request body
-    if (schema && schema.body) {
+    const isGetOrHead = m.toUpperCase() === 'GET' || m.toUpperCase() === 'HEAD';
+
+    // Fill or clear request body
+    if (!isGetOrHead && schema && schema.body) {
       const template = generateMockData('body', schema.body);
       setBodyMode('json');
       setReqBody(JSON.stringify(template, null, 2));
+      setBodyFields([]);
+      setUploads([]);
+    } else {
+      setBodyMode('none');
+      setReqBody('');
+      setBodyFields([]);
+      setUploads([]);
+    }
+
+    // Switch away from body sub-tab on GET/HEAD endpoints
+    if (isGetOrHead) {
+      setActiveSubTab((current) => (current === 'body' ? 'params' : current));
     }
 
     // Fill query parameters
@@ -639,13 +656,22 @@ export const RequestBuilder: React.FC<RequestBuilderProps> = ({
     }
     setHeaders(h);
 
-    if (replay.body) {
+    if (
+      replay.body &&
+      replay.method?.toUpperCase() !== 'GET' &&
+      replay.method?.toUpperCase() !== 'HEAD'
+    ) {
       setBodyMode('json');
       setReqBody(
         typeof replay.body === 'string'
           ? replay.body
           : JSON.stringify(replay.body, null, 2),
       );
+    } else {
+      setBodyMode('none');
+      setReqBody('');
+      setBodyFields([]);
+      setUploads([]);
     }
 
     try {
@@ -711,23 +737,27 @@ export const RequestBuilder: React.FC<RequestBuilderProps> = ({
     }
 
     let body: any = undefined;
-    if (bodyMode === 'json' && reqBody.trim()) {
-      try {
-        body = JSON.parse(resolveVariables(reqBody).trim());
-      } catch (err: any) {
-        alert('Invalid JSON request body: ' + err.message);
-        setSending(false);
-        return;
+    const isGetOrHead =
+      method.toUpperCase() === 'GET' || method.toUpperCase() === 'HEAD';
+    if (!isGetOrHead) {
+      if (bodyMode === 'json' && reqBody.trim()) {
+        try {
+          body = JSON.parse(resolveVariables(reqBody).trim());
+        } catch (err: any) {
+          alert('Invalid JSON request body: ' + err.message);
+          setSending(false);
+          return;
+        }
+      } else if (bodyMode === 'text' && reqBody) {
+        body = resolveVariables(reqBody);
+      } else if (bodyMode === 'form-data' || bodyMode === 'urlencoded') {
+        body = bodyFields.reduce<Record<string, string>>((fields, field) => {
+          if (field.enabled === false) return fields;
+          const key = resolveVariables(field.key).trim();
+          if (key) fields[key] = resolveVariables(field.value);
+          return fields;
+        }, {});
       }
-    } else if (bodyMode === 'text' && reqBody) {
-      body = resolveVariables(reqBody);
-    } else if (bodyMode === 'form-data' || bodyMode === 'urlencoded') {
-      body = bodyFields.reduce<Record<string, string>>((fields, field) => {
-        if (field.enabled === false) return fields;
-        const key = resolveVariables(field.key).trim();
-        if (key) fields[key] = resolveVariables(field.value);
-        return fields;
-      }, {});
     }
 
     let finalPath = resolveVariables(path).trim();
@@ -809,9 +839,9 @@ export const RequestBuilder: React.FC<RequestBuilderProps> = ({
           path: finalPath,
           headers: hdrs,
           query,
-          body,
-          bodyMode,
-          files: uploads,
+          body: isGetOrHead ? undefined : body,
+          bodyMode: isGetOrHead ? 'none' : bodyMode,
+          files: isGetOrHead ? [] : uploads,
         }),
       });
 
@@ -949,7 +979,11 @@ export const RequestBuilder: React.FC<RequestBuilderProps> = ({
           `${encodeURIComponent(resolveVariables(q.key))}=${encodeURIComponent(resolveVariables(q.value))}`,
       )
       .join('&');
-    const fullUrl = `http://localhost:3000${finalPath}${queryString ? `?${queryString}` : ''}`;
+    const baseUrl =
+      discovery?.appBaseUrl ||
+      discovery?.config?.appBaseUrl ||
+      'http://localhost:3000';
+    const fullUrl = `${baseUrl}${finalPath}${queryString ? `?${queryString}` : ''}`;
 
     const hdrsObj: Record<string, string> = {};
     headers
@@ -1055,7 +1089,7 @@ func main() {
 
   return (
     <div
-      className={`request-tester-layout ${routesSidebarCollapsed ? 'routes-collapsed' : ''} mobile-pane-${mobilePane}`}
+      className={`request-tester-layout ${routesSidebarCollapsed ? 'routes-collapsed' : ''} ${responseCollapsed ? 'response-collapsed' : ''} mobile-pane-${mobilePane}`}
     >
       {/* Mobile Top Segmented Switcher (Routes | Request | Response) */}
       <div className="mobile-tester-nav">
@@ -1109,9 +1143,31 @@ func main() {
         </button>
       </div>
 
+      {/* Collapsed Rail for API Routes */}
+      {routesSidebarCollapsed && (
+        <div
+          role="button"
+          tabIndex={0}
+          className="collapsed-section-rail left"
+          style={{ gridArea: 'routes', gridColumn: 1 }}
+          onClick={() => setRoutesSidebarCollapsed(false)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ')
+              setRoutesSidebarCollapsed(false);
+          }}
+          title="Click to expand API Routes sidebar"
+        >
+          <PanelLeftOpen size={14} />
+          <span className="rail-label">Routes</span>
+        </div>
+      )}
+
       {/* ── SUB-SIDEBAR: Routes, Collections & History ─────────── */}
       {(!routesSidebarCollapsed || mobilePane === 'routes') && (
-        <aside className="request-routes-sidebar">
+        <aside
+          className="request-routes-sidebar"
+          style={{ gridArea: 'routes', gridColumn: 1 }}
+        >
           {/* Header Segmented Tabs (Routes | Collections | History) */}
           <div className="routes-sidebar-tabs">
             <button
@@ -2181,7 +2237,10 @@ func main() {
       )}
 
       {/* ── CENTER PANE: Request Builder (Option A) ───────────────── */}
-      <div className="request-builder-pane">
+      <div
+        className="request-builder-pane"
+        style={{ gridArea: 'request', gridColumn: 2, minWidth: 0 }}
+      >
         {/* Top Request Bar */}
         <div
           style={{
@@ -2217,7 +2276,22 @@ func main() {
             <select
               className={`method-select ${method.toLowerCase()}`}
               value={method}
-              onChange={(e) => setMethod(e.target.value)}
+              onChange={(e) => {
+                const nextMethod = e.target.value;
+                setMethod(nextMethod);
+                const isGetOrHead =
+                  nextMethod.toUpperCase() === 'GET' ||
+                  nextMethod.toUpperCase() === 'HEAD';
+                if (isGetOrHead) {
+                  setBodyMode('none');
+                  setReqBody('');
+                  setBodyFields([]);
+                  setUploads([]);
+                  setActiveSubTab((current) =>
+                    current === 'body' ? 'params' : current,
+                  );
+                }
+              }}
             >
               {METHOD_OPTIONS.map((m) => (
                 <option key={m} value={m}>
@@ -2291,6 +2365,29 @@ func main() {
                 ⌘↵
               </kbd>
             </button>
+
+            {/* Expand Response Inspector Button (when collapsed) */}
+            {responseCollapsed && (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{
+                  borderRadius: 0,
+                  borderLeft: '1px solid var(--border)',
+                  padding: '0 12px',
+                  color: 'var(--text-secondary)',
+                  fontSize: '11px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '5px',
+                }}
+                onClick={() => setResponseCollapsed(false)}
+                title="Expand Response Inspector"
+              >
+                <PanelRightOpen size={13} style={{ color: 'var(--accent)' }} />
+                <span style={{ fontWeight: 500 }}>Response</span>
+              </button>
+            )}
           </div>
 
           {/* Active Discovered Route Metadata Pill */}
@@ -3895,7 +3992,10 @@ func main() {
       </div>
 
       {/* ── RIGHT PANE: Response Inspector (Option 3 Vercel & Railway style) ──────────── */}
-      <div className="response-inspector-pane">
+      <div
+        className="response-inspector-pane"
+        style={{ gridArea: 'response', gridColumn: 3 }}
+      >
         {/* Response Header */}
         <div className="pane-header">
           {response ? (
@@ -3997,14 +4097,51 @@ func main() {
                 >
                   <Download size={12} />
                 </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{
+                    padding: '3px 5px',
+                    color: 'var(--text-muted)',
+                    height: 'auto',
+                  }}
+                  onClick={() => setResponseCollapsed(true)}
+                  title="Collapse Response Inspector"
+                >
+                  <PanelRightClose size={13} />
+                </button>
               </div>
             </>
           ) : (
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-              <Activity size={13} style={{ color: 'var(--text-muted)' }} />
-              <span style={{ color: 'var(--text-muted)', fontWeight: 500 }}>
-                Live Response Inspector
-              </span>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                width: '100%',
+              }}
+            >
+              <div
+                style={{ display: 'flex', alignItems: 'center', gap: '6px' }}
+              >
+                <Activity size={13} style={{ color: 'var(--text-muted)' }} />
+                <span style={{ color: 'var(--text-muted)', fontWeight: 500 }}>
+                  Live Response Inspector
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{
+                  padding: '3px 5px',
+                  color: 'var(--text-muted)',
+                  height: 'auto',
+                }}
+                onClick={() => setResponseCollapsed(true)}
+                title="Collapse Response Inspector"
+              >
+                <PanelRightClose size={13} />
+              </button>
             </div>
           )}
         </div>
@@ -5155,6 +5292,24 @@ func main() {
           )}
         </div>
       </div>
+
+      {/* Collapsed Rail for Response Inspector */}
+      {responseCollapsed && (
+        <div
+          role="button"
+          tabIndex={0}
+          className="collapsed-section-rail right"
+          style={{ gridArea: 'response', gridColumn: 3 }}
+          onClick={() => setResponseCollapsed(false)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') setResponseCollapsed(false);
+          }}
+          title="Click to expand Response Inspector"
+        >
+          <PanelRightOpen size={14} />
+          <span className="rail-label">Response</span>
+        </div>
+      )}
 
       {/* ── Route Selector Modal Triggered by 'Routes' button ─────── */}
       {routePickerOpen && (

@@ -29,6 +29,8 @@ export interface ClientRequest {
   query?: Record<string, string | number | boolean | undefined | null>;
   body?: unknown;
   headers?: Record<string, string>;
+  /** Optional AbortSignal to cancel this request and halt any retry backoff. */
+  signal?: AbortSignal;
 }
 
 export interface ClientResponse<T = unknown> {

@@ -6,6 +6,7 @@ export * from './deprecation';
 export * from './dispatcher';
 export * from './errors';
 export * from './lifecycle';
+export * from './net';
 export * from './registry';
 export * from './router';
 export * from './sanitize';

@@ -8,16 +8,25 @@ import type {
   RequestState,
   ResponseCapabilities,
   SerializerInput,
+  SseEvent,
+  SseFrameMeta,
+  SseStreamOptions,
 } from '@axiomify/core';
 import {
   ADAPTER_LOCK_TOKEN,
   AxiomifyError,
+  formatSseFrame,
+  HEADER_INJECTION_PATTERN,
+  isValidHeaderName,
   makeSerialize,
   parseCookieHeader,
   RequestStateImpl,
+  resolveClientIp,
+  sanitizeRequestId,
   serializeCookie,
+  streamSseAsyncIterable,
 } from '@axiomify/core';
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync, unlinkSync } from 'node:fs';
 import type {
   Http2SecureServer,
   Http2Server,
@@ -32,7 +41,6 @@ import type { TLSSocket } from 'node:tls';
 
 import { parseBodyBuffer } from './body';
 import { buildErrorCache, ErrorCache } from './error-cache';
-import { HEADER_INJECTION_PATTERN } from './headers';
 import { fastParseQuery } from './query';
 
 // ---------------------------------------------------------------------------
@@ -78,6 +86,7 @@ const FORBIDDEN_H2_HEADERS = new Set([
 const H2_CAPABILITIES: ResponseCapabilities = {
   sse: true,
   streaming: true,
+  trailers: true,
 };
 
 // Process-local atomic counter for request IDs — same scheme as
@@ -114,8 +123,14 @@ export interface Http2AdapterTlsOptions {
 }
 
 export interface Http2AdapterOptions {
-  /** Listening port. @default 3000 (mirrors NativeAdapter) */
+  /** Listening port. Mutually exclusive with `socketPath`. @default 3000 (mirrors NativeAdapter) */
   port?: number;
+  /**
+   * Optional Unix domain socket path (e.g. `'/tmp/axiomify-h2.sock'`).
+   * Mutually exclusive with `port`. Stale socket files are unlinked safely
+   * before binding and removed on `close()`.
+   */
+  socketPath?: string;
   /**
    * TLS configuration. Required unless `h2c: true` — browsers only speak
    * HTTP/2 over TLS. Provide either inline `key`/`cert` or `keyFile`/`certFile`.
@@ -141,6 +156,8 @@ export interface Http2AdapterOptions {
   trustProxy?: boolean;
   /** Validates the socket peer address before X-Forwarded-For is trusted. */
   proxyIpValidator?: (ip: string) => boolean;
+  /** Throw at startup when trustProxy: true without proxyIpValidator (defaults to app.strictSchema). */
+  strictTrustProxy?: boolean;
   /**
    * Global request timeout in milliseconds. If headers are not sent within
    * this duration the request is answered with 504. 0 disables.
@@ -217,11 +234,12 @@ export class Http2Request implements AxiomifyRequest {
 
   get id(): string {
     if (!this._id) {
-      const raw = this.headers['x-request-id'];
-      const upstream = Array.isArray(raw) ? raw[0] : raw;
-      this._id = upstream ?? `${_h2PidHex}-${(++_h2ReqCounter).toString(36)}`;
+      this._id = sanitizeRequestId(
+        this.headers['x-request-id'],
+        () => `${_h2PidHex}-${(++_h2ReqCounter).toString(36)}`,
+      );
     }
-    return this._id;
+    return this._id as string;
   }
 
   /** Lazy query parsing. Multi-value keys preserved as `string[]`. */
@@ -279,7 +297,20 @@ export class Http2Response implements AxiomifyResponse {
   public headersSent = false;
   public aborted = false;
   public isStreaming = false;
-  public onStreamClose: (() => void) | null = null;
+  private _onStreamClose: (() => void) | null = null;
+  private _streamFinished = false;
+
+  get onStreamClose(): (() => void) | null {
+    return this._onStreamClose;
+  }
+
+  set onStreamClose(cb: (() => void) | null) {
+    this._onStreamClose = cb;
+    if (cb && this._streamFinished) {
+      this._streamFinished = false;
+      cb();
+    }
+  }
   public raw: Http2ServerResponse;
   public readonly capabilities: ResponseCapabilities = H2_CAPABILITIES;
   public payload?: unknown;
@@ -288,10 +319,11 @@ export class Http2Response implements AxiomifyResponse {
   private readonly _req: Http2Request;
   private readonly _method: HttpMethod;
   private readonly _serialize: (input: SerializerInput) => unknown;
-  private _headers: Record<string, string> = {};
+  private _headers: Record<string, string> = Object.create(null);
   // Set-Cookie kept out of _headers — RFC 6265 forbids folding multiple
   // cookies into one line; emitted as a string[] header value at write time.
   private _cookies: string[] | null = null;
+  private _trailers: Record<string, string> | null = null;
   private readonly _serializeInput: SerializerInput;
   private readonly _onHeadersSent?: () => void;
 
@@ -328,16 +360,12 @@ export class Http2Response implements AxiomifyResponse {
   }
 
   header(key: string, value: string): this {
-    // Reject CR/LF/NUL — response-splitting prevention, identical policy to
-    // NativeResponse.header(). node:http2 validates too, but throwing the
-    // same adapter-level error keeps behavior uniform across adapters.
-    if (
-      HEADER_INJECTION_PATTERN.test(key) ||
-      HEADER_INJECTION_PATTERN.test(value)
-    ) {
+    // Reject invalid header field names (RFC 9110 §5.6.2 token) and CR/LF/NUL
+    // in values — identical policy to NativeResponse.header().
+    if (!isValidHeaderName(key) || HEADER_INJECTION_PATTERN.test(value)) {
       throw new Error(
-        `[Axiomify/native] header() rejected CR/LF in name or value ` +
-          `(response splitting prevention). Strip control characters before ` +
+        `[Axiomify/native] header() rejected invalid name or CR/LF/NUL value ` +
+          `(response splitting prevention). Use RFC 9110 header tokens and strip control characters before ` +
           `passing user-controlled data to res.header().`,
       );
     }
@@ -347,17 +375,43 @@ export class Http2Response implements AxiomifyResponse {
       // unnecessary on the h1 fallback; drop silently for portability.
       return this;
     }
-    this._headers[key] = value;
+    this._headers[lower] = value;
     return this;
   }
 
   getHeader(key: string): string | undefined {
-    return this._headers[key];
+    return this._headers[key.toLowerCase()];
   }
 
   removeHeader(key: string): this {
-    delete this._headers[key];
+    delete this._headers[key.toLowerCase()];
     return this;
+  }
+
+  setTrailer(name: string, value: string): this {
+    if (!isValidHeaderName(name) || HEADER_INJECTION_PATTERN.test(value)) {
+      throw new Error(
+        `[Axiomify/native] setTrailer() rejected invalid name or CR/LF/NUL value ` +
+          `(response splitting prevention).`,
+      );
+    }
+    const lower = name.toLowerCase();
+    if (FORBIDDEN_H2_HEADERS.has(lower)) {
+      throw new Error(
+        `[Axiomify/native] setTrailer() rejected forbidden connection-specific trailer "${name}".`,
+      );
+    }
+    (this._trailers ??= Object.create(null))[lower] = value;
+    return this;
+  }
+
+  private _flushTrailers(): void {
+    if (!this._trailers) return;
+    const trailers = this._trailers;
+    this._trailers = null;
+    if (typeof this.raw.addTrailers === 'function') {
+      this.raw.addTrailers(trailers);
+    }
   }
 
   cookie(name: string, value: string, options?: CookieOptions): this {
@@ -383,6 +437,9 @@ export class Http2Response implements AxiomifyResponse {
     const out: Record<string, string | string[]> = {};
     if (contentType !== undefined) out['content-type'] = contentType;
     for (const k in this._headers) out[k] = this._headers[k];
+    if (this._trailers !== null && out['trailer'] === undefined) {
+      out['trailer'] = Object.keys(this._trailers).join(', ');
+    }
     if (this._cookies !== null) out['set-cookie'] = this._cookies;
     this.raw.writeHead(this.statusCode, out);
   }
@@ -415,6 +472,10 @@ export class Http2Response implements AxiomifyResponse {
     this._writeHead('application/json');
     if (this._method === 'HEAD') {
       this.raw.end();
+    } else if (this._trailers !== null) {
+      this.raw.write(body);
+      this._flushTrailers();
+      this.raw.end();
     } else {
       this.raw.end(body);
     }
@@ -445,6 +506,10 @@ export class Http2Response implements AxiomifyResponse {
     this._writeHead(contentType);
     if (this._method === 'HEAD') {
       this.raw.end();
+    } else if (this._trailers !== null) {
+      this.raw.write(body);
+      this._flushTrailers();
+      this.raw.end();
     } else {
       this.raw.end(body);
     }
@@ -459,6 +524,17 @@ export class Http2Response implements AxiomifyResponse {
     }
     this.headersSent = true;
     this._onHeadersSent?.();
+
+    if (this._method === 'HEAD' || NULL_BODY_STATUSES.has(this.statusCode)) {
+      delete this._headers['content-length'];
+      this._writeHead(
+        NULL_BODY_STATUSES.has(this.statusCode) ? undefined : contentType,
+      );
+      this.raw.end();
+      readable.destroy();
+      return;
+    }
+
     this.isStreaming = true;
 
     this._writeHead(contentType);
@@ -471,12 +547,30 @@ export class Http2Response implements AxiomifyResponse {
     const finish = () => {
       if (closed) return;
       closed = true;
-      self.onStreamClose?.();
+      if (self._onStreamClose) {
+        self._onStreamClose();
+      } else {
+        self._streamFinished = true;
+      }
     };
 
     // pipe() gives us pause/resume backpressure against the HTTP/2 stream's
-    // flow-control window (or the h1 socket) for free.
-    readable.pipe(res as unknown as NodeJS.WritableStream, { end: true });
+    // flow-control window (or the h1 socket) for free. Keep `end: false` so
+    // any trailing headers queued before stream completion flush via
+    // addTrailers() prior to ending the stream.
+    readable.pipe(res as unknown as NodeJS.WritableStream, { end: false });
+
+    readable.once('end', () => {
+      if (!self.aborted) {
+        try {
+          self._flushTrailers();
+          res.end();
+        } catch {
+          /* stream already gone */
+        }
+      }
+      finish();
+    });
 
     readable.on('error', () => {
       if (!self.aborted) {
@@ -557,26 +651,12 @@ export class Http2Response implements AxiomifyResponse {
     }
   }
 
-  sseSend(data: unknown, event?: string): void {
+  sseSend(data: unknown, event?: string, meta?: SseFrameMeta): void {
     if (this.aborted) return;
+    const payload = formatSseFrame(data, event, meta);
     if (!this.headersSent) {
       this.sseInit();
     }
-
-    // Identical framing to NativeResponse.sseSend.
-    const parts: string[] = [];
-    if (event) {
-      parts.push('event: ', event, '\n');
-    }
-    if (data !== undefined && data !== null) {
-      const serialized = typeof data === 'string' ? data : JSON.stringify(data);
-      const lines = serialized.split('\n');
-      for (const line of lines) {
-        parts.push('data: ', line, '\n');
-      }
-    }
-    parts.push('\n');
-    const payload = parts.join('');
 
     if (
       this._pendingSseBytes + payload.length >
@@ -597,6 +677,22 @@ export class Http2Response implements AxiomifyResponse {
     this._pendingSseBytes += payload.length;
     this._flushSse();
   }
+
+  async sse(
+    source: AsyncIterable<SseEvent>,
+    options?: SseStreamOptions,
+  ): Promise<void> {
+    await streamSseAsyncIterable(this, source, options, this._req.signal);
+    if (!this.aborted) {
+      try {
+        this._flushTrailers();
+        this.raw.end();
+      } catch {
+        /* already ended */
+      }
+      this.onStreamClose?.();
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -606,6 +702,7 @@ export class Http2Response implements AxiomifyResponse {
 export class Http2Adapter {
   private readonly _app: Axiomify;
   private readonly _port: number;
+  private readonly _socketPath?: string;
   private readonly _server: Http2SecureServer | Http2Server;
   private readonly _maxBodySize: number;
   private readonly _trustProxy: boolean;
@@ -626,8 +723,25 @@ export class Http2Adapter {
   private _onShutdown?: () => void | Promise<void>;
 
   constructor(app: Axiomify, options: Http2AdapterOptions = {}) {
+    if (options.socketPath !== undefined && options.port !== undefined) {
+      throw new AxiomifyError(
+        '[Axiomify/native] Http2Adapter: configure either `port` or `socketPath`, not both.',
+      );
+    }
+    if (options.socketPath !== undefined) {
+      if (
+        typeof options.socketPath !== 'string' ||
+        options.socketPath.trim().length === 0 ||
+        options.socketPath.includes('\0')
+      ) {
+        throw new AxiomifyError(
+          '[Axiomify/native] Http2Adapter: `socketPath` must be a non-empty path without NUL bytes.',
+        );
+      }
+    }
     this._app = app;
     this._app.lockRoutes(ADAPTER_LOCK_TOKEN, '@axiomify/native Http2Adapter');
+    this._socketPath = options.socketPath;
     this._port = options.port ?? 3000;
     this._maxBodySize = options.maxBodySize ?? 1_048_576;
     this._trustProxy = options.trustProxy ?? false;
@@ -641,12 +755,16 @@ export class Http2Adapter {
 
     // Same startup guard as NativeAdapter: a bare trustProxy is a spoofable
     // X-Forwarded-For sink. Warn (or throw under strictSchema).
+    const strictTrust =
+      options.strictTrustProxy !== undefined
+        ? options.strictTrustProxy
+        : this._app.strictSchema;
     if (this._trustProxy && !this._proxyIpValidator) {
       const msg =
         'AxiomifyWarning: trustProxy is enabled but no proxyIpValidator is configured. ' +
         'X-Forwarded-For can be spoofed to bypass rate limiting. ' +
         'Configure a CIDR allowlist for trusted proxy IPs.';
-      if (this._app.strictSchema) {
+      if (strictTrust) {
         throw new AxiomifyError(msg);
       } else {
         this._logger.warn(msg);
@@ -746,14 +864,11 @@ export class Http2Adapter {
     headers: Record<string, string | string[]>,
   ): string {
     if (this._trustProxy && this._proxyIpValidator) {
-      if (this._proxyIpValidator(socketAddress)) {
-        const xff = headers['x-forwarded-for'];
-        const first = Array.isArray(xff) ? xff[0] : xff;
-        if (first) {
-          const client = first.split(',')[0].trim();
-          if (client) return client;
-        }
-      }
+      return resolveClientIp(
+        socketAddress,
+        headers['x-forwarded-for'],
+        this._proxyIpValidator,
+      );
     }
     return socketAddress;
   }
@@ -910,9 +1025,11 @@ export class Http2Adapter {
                   ? anyErr.status
                   : 500;
             const errMsg =
-              typeof anyErr.message === 'string'
-                ? anyErr.message
-                : 'Internal Server Error';
+              process.env.NODE_ENV === 'production' && errStatus >= 500
+                ? 'Internal Server Error'
+                : typeof anyErr.message === 'string'
+                  ? anyErr.message
+                  : 'Internal Server Error';
             axRes.status(errStatus).send(null, errMsg);
           } catch {
             this._writeCachedError(res, this._errorCache.cached500, 500);
@@ -1005,16 +1122,30 @@ export class Http2Adapter {
   // Lifecycle
   // -------------------------------------------------------------------------
 
+  public get socketPath(): string | undefined {
+    return this._socketPath;
+  }
+
+  private _unlinkSocketIfExists(): void {
+    if (!this._socketPath) return;
+    try {
+      if (lstatSync(this._socketPath).isSocket()) {
+        unlinkSync(this._socketPath);
+      }
+    } catch {
+      // Socket file absent or already removed.
+    }
+  }
+
   /**
    * Start listening. The callback receives the bound port (useful with
-   * `port: 0` for ephemeral test servers).
+   * `port: 0` for ephemeral test servers, or `0` when bound to `socketPath`).
    */
   public listen(
     callback?: (port: number) => void,
     onError?: (err: Error) => void,
     portOverride?: number,
   ): void {
-    const port = portOverride ?? this._port;
     const handleError = (err: Error) => {
       if (onError) {
         onError(err);
@@ -1025,6 +1156,18 @@ export class Http2Adapter {
       }
     };
     this._server.once('error', handleError);
+    if (this._socketPath && portOverride === undefined) {
+      this._unlinkSocketIfExists();
+      this._server.listen(this._socketPath, () => {
+        this._server.removeListener('error', handleError);
+        this._listening = true;
+        this._installCrashGuard();
+        callback?.(0);
+      });
+      return;
+    }
+
+    const port = portOverride ?? this._port;
     this._server.listen(port, '0.0.0.0', () => {
       this._server.removeListener('error', handleError);
       this._listening = true;
@@ -1080,6 +1223,7 @@ export class Http2Adapter {
       }, this._closeTimeout);
       force.unref();
     }
+    this._unlinkSocketIfExists();
     this._removeCrashGuard();
   }
 
