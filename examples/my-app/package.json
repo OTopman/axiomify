@@ -36,9 +36,9 @@
     "tsup": "^8.5.1"
   },
   "devDependencies": {
-    "@opentelemetry/auto-instrumentations-node": "^0.83.0",
-    "@opentelemetry/exporter-trace-otlp-grpc": "^0.301.0",
-    "@opentelemetry/sdk-node": "^0.301.0",
+    "@opentelemetry/auto-instrumentations-node": "^0.85.0",
+    "@opentelemetry/exporter-trace-otlp-grpc": "^0.303.0",
+    "@opentelemetry/sdk-node": "^0.303.0",
     "@types/jsonwebtoken": "^9.0.6",
     "@types/node": "^22.0.0",
     "jsonwebtoken": "^9.0.2",

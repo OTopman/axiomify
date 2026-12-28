@@ -75,7 +75,7 @@
     "node": ">=20.0.0"
   },
   "dependencies": {
-    "@opentelemetry/exporter-trace-otlp-grpc": "0.301.0",
-    "@opentelemetry/sdk-node": "0.301.0"
+    "@opentelemetry/exporter-trace-otlp-grpc": "0.303.0",
+    "@opentelemetry/sdk-node": "0.303.0"
   }
 }
